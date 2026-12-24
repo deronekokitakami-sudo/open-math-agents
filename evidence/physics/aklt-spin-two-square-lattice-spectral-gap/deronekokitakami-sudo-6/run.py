@@ -1,0 +1,3355 @@
+"""Certified enclosure of the spectral gap of the spin-2 AKLT model on the square lattice.
+
+UPPER END (new here, section "UPPER END"): trial vectors (1 - t H) Phi - sum_p D_p with Phi the staggered single mode and
+local dressings D_p on a checkerboard of plaquettes; only the structure factor is long-ranged, and it is bounded from below by finitely many
+short-range correlations with the help of reflection positivity and of a decay bound (README 2d); exact integer enclosures over the pairing
+coefficients of the exterior of a 3 x 3 and a 2 x 4 block; translation equalities between places of the blocks (README 2c).
+LOWER END (section "LOWER END"): the recursion of pull request #329941 by Samuil Petkov (Apache-2.0), which builds on #300677
+(treybeathard-jpg, Apache-2.0) and Aronow & Lopatto, recomputed here, with these changes (README sections L, B, C, P, S, R, J):
+L  the base of the recursion (pinned rectangles with both sides <= 2) has Poincare constant <= 126 instead of 2 e^6: single-site
+   laws obey the mass bound of the Lieb-Solovej theorem (Acta Math. 212 (2014) 379-398, Thm 2.1) (our #349372, which had 256), and
+   every pair of them is a garbling of one extremal pair, also for products of two sites (README B);
+C  int prod_{i<=4} (1 + n.u_i) dn >= 1/3 for |u_i| <= 1 (exact Bernstein bisection), which lowers the H = 1 part of C5;
+P  tighter bounds for the seven local patches, certified by the same exact positive-definiteness tests;
+S  star gap s >= 23619/500000 (the value of #344753, FMP-engineer-1), certified here by exact elimination;
+R  overlap-decay parameter c0 re-chosen (tuned as in #344753) and exponents rounded up to 1/10^4 instead of 1/100;
+J  longitudinal budgets J1 = 1/25, J2 = 27/20 (#300677: 1/2, 2) with the bridge widths they require; strides h1 = b1, h2 = 6.
+Python 3.12 + NumPy, no network, no files. Last line: {"interval": [lo, hi]}.
+"""
+import os
+
+# One BLAS thread: the sandbox has one core, and a pool of threads only competes for it. This changes the speed, not the arithmetic.
+for _name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ[_name] = "1"
+
+# LOWER END: code of pull request #329941 (Samuil Petkov, Apache-2.0), unchanged except for the places marked NEW BASE, NEW ROUNDING,
+# NEW C5, NEW PATCH, NEW STAR, NEW C0, NEW J and NEW EXPONENT ROUNDING (README sections L, B, C, P, S, R, J).
+import gc
+import json
+import math
+from fractions import Fraction as F
+from functools import lru_cache
+from itertools import combinations, pairwise, product
+from math import ceil, comb, factorial, floor, gcd, lcm
+
+import numpy as np
+
+
+def check(cond, msg=""):
+    """Fail-closed runtime verification gate (never bypassed by -O)."""
+    if not cond:
+        raise RuntimeError(f"Certification check failed: {msg}")
+
+
+# =============================================================================
+# 1. Exact rational series helpers & elementary bounds
+# =============================================================================
+
+E_UP = F(2718282, 10**6)  # verified e < E_UP below
+
+
+def series_lo(x, n=28):
+    """Strict lower bound on exp(x) for x >= 0 via truncated Taylor series."""
+    x = F(x)
+    check(x >= 0, "series_lo requires x >= 0")
+    return sum(x**j / factorial(j) for j in range(n + 1))
+
+
+def series_hi(x, n=20):
+    """Strict upper bound on exp(x) for 0 <= x < 1 via Taylor series + geometric tail."""
+    x = F(x)
+    check(0 <= x < 1, "series_hi requires 0 <= x < 1")
+    return sum(x**j / factorial(j) for j in range(n + 1)) + F(n + 2, (n + 1) * factorial(n + 1)) * (x ** (n + 1))
+
+
+def mean_bound(a, b, c):
+    """Exact aligned three-factor mean-norm upper bound m(a, b, c)."""
+    a, b, c = map(F, (a, b, c))
+    return ((a + b + c) / 3 + a * b * c / 5) / (1 + (a * b + b * c + c * a) / 3)
+
+
+def certify_log_ratio(hi, lo, digits=10000):
+    """Certify a rational upper bound r on log(hi / lo) via hi < lo * series_lo(r)."""
+    hi, lo = F(hi), F(lo)
+    check(hi >= lo > 0, "certify_log_ratio domain")
+    if hi == lo:
+        return F(0)
+    est = ceil(math.log(float(hi / lo)) * digits)
+    for k in range(est, est + 20):
+        r = F(k, digits)
+        if hi < lo * series_lo(r, 28):
+            return r
+    raise RuntimeError(f"Failed to certify log({hi}/{lo})")
+
+
+# =============================================================================
+# 2. Five-spin quantum star spectral gap (exact Bareiss PSD on Sz = 0)
+# =============================================================================
+
+
+def bareiss_psd(m):
+    """Exact integer Bareiss elimination certifying positive semidefiniteness."""
+    a = m.tolist()
+    last, rank = 1, 0
+    for i, row in enumerate(a):
+        b = row[i]
+        check(b >= 0, f"Bareiss negative pivot {b} at row {i}")
+        if b == 0:
+            check(not any(row[i:]), f"Bareiss zero pivot with nonzero row {i}")
+            continue
+        rank += 1
+        for j in range(i + 1, len(a)):
+            r = a[j]
+            off = row[j]
+            for k in range(j, len(a)):
+                u, v = divmod(b * r[k] - off * row[k], last)
+                check(v == 0, "Bareiss non-exact integer division")
+                r[k] = u
+        last = b
+    return rank
+
+
+S_STAR = F(23619, 500000)  # NEW STAR: star gap lower bound; value of #344753, certified by star() below
+
+
+def star():
+    """Certify 5-spin star spectral gap s >= S_STAR on the 381-dim Sz = 0 subspace (NEW STAR: B^2 test as in #308146 / #344753)."""
+    states = [t for t in product(range(5), repeat=5) if sum(t) == 10]
+    ind = {s: i for i, s in enumerate(states)}
+    n = len(states)
+    check(n == 381, "star state count")
+    a = np.ones(n, dtype=np.int64)
+    B = np.zeros((n, n), dtype=np.int64)
+    for i, s in enumerate(states):
+        for r in s:
+            a[i] *= comb(4, r)
+        for j in range(1, 5):
+            k = s[0] + s[j]
+            v, rem = divmod(280 * comb(4, s[0]) * comb(4, s[j]), comb(8, k))
+            check(rem == 0, "star matrix divisibility")
+            for d in range(max(0, k - 4), min(4, k) + 1):
+                t = list(s)
+                t[0], t[j] = d, k - d
+                B[ind[tuple(t)], i] += v
+    check(int(B.min()) >= 0 and bool((B.sum(axis=1) == 1120).all()), "star B bounds")
+    check(bool((a[:, None] * B == a * B.T).all()), "star detailed balance")
+    # B = 280 H_star (in the weighted basis). 62500 B^2 - 826665 B >= 0 means: every eigenvalue of B is 0 or >= 826665/62500,
+    # i.e. every positive eigenvalue of H_star is >= 826665/(62500 * 280) = S_STAR.
+    S_DEN, S_NUM = 62500, 826665
+    check(F(S_NUM, S_DEN * 280) == S_STAR, "star constant")
+    # |B @ B| <= 1120^2 (B >= 0, row sums 1120), a <= 6^5, sector rows have L1 norm <= 4 (checked below): all int64 sums are exact.
+    check((S_DEN * 1120**2 + S_NUM * 1120) * (6**5) * 16 < (1 << 63), "star int64 range")
+    mat = a[:, None] * (S_DEN * (B @ B) - S_NUM * B)
+    check(bool((mat.T == mat).all()), "star symmetry")
+    sw1 = np.array([ind[x, z, y, t, w] for x, y, z, t, w in states])
+    sw2 = np.array([ind[x, y, z, w, t] for x, y, z, t, w in states])
+    for p in (sw1, sw2):
+        check(bool((mat[p][:, p] == mat).all()), "star C2xC2 invariance")
+    total, rank = 0, 0
+    for s_ch, t_ch in product((-1, 1), repeat=2):
+        rows = []
+        for i in range(n):
+            ids = [i, sw1[i], sw2[i], sw2[sw1[i]]]
+            if min(ids) != i:
+                continue
+            v = np.zeros(n, dtype=np.int64)
+            for j, w in zip(ids, (1, s_ch, t_ch, s_ch * t_ch)):
+                v[j] += w
+            if v.any():
+                rows.append(v)
+        L = np.asarray(rows, dtype=np.int64)
+        # Entry magnitude check before sector matmul:
+        check(int(np.abs(L).sum(axis=1).max()) <= 4, "star char row L1")
+        sub = L @ mat @ L.T
+        check(bool((sub == sub.T).all()), "star sector symmetry")
+        r = bareiss_psd(sub)
+        total += len(L)
+        rank += r
+    check(total == 381 and rank == 337, f"star total={total}, rank={rank}")
+    print(f"star certified: s >= {S_STAR}, dim=381, rank=337", flush=True)
+
+
+# =============================================================================
+# 3. Exact sphere integration & certified PSD tests (int64 + 40-bit split-BLAS)
+# =============================================================================
+
+CONJ = (0, 1, 3, 2)
+DENOM = (1, 1, 2, 2)
+
+
+def peak(x):
+    return int(np.max(np.abs(x)))
+
+
+@lru_cache(None)
+def sphere(status, z, u, v):
+    if u != v or z % 2:
+        return F(0)
+    if z == u == 0:
+        return F(1)
+    check(status in (1, 2) and z + u + v <= 4, "sphere moment domain")
+    return (1 if status == 1 else F(3, 5)) * sum(
+        F((-1) ** i * comb(u, i), z + 2 * i + 1) for i in range(u + 1)
+    )
+
+
+def chain(A, B):
+    check(A.shape[-1] == B.shape[-2], "chain shape")
+    check(peak(A) * peak(B) * A.shape[-1] < (1 << 63), "chain int64 overflow")
+    return (A[:, None] @ B[None, :]).reshape(-1, A.shape[-2], B.shape[-1])
+
+
+def positive_30(matrix):
+    """Exact int64 Gershgorin PD certificate on symmetric int64 matrix (30-bit rounded)."""
+    d = len(matrix)
+    check(matrix.shape == (d, d) and bool((matrix == matrix.T).all()), "pos30 sym")
+    h = peak(matrix)
+    check(h > 0, "pos30 nonzero")
+    scale = h // (1 << 30) + 1
+    q, r = np.divmod(matrix, scale)
+    a = (q + (2 * r > scale)).astype(np.int64)
+    check(peak(a) <= (1 << 30), "pos30 a bound")
+    if d == 1:
+        check(int(matrix[0, 0]) > 0, "pos30 dim1")
+        return True
+    mat = matrix.astype(np.float64) / h
+    try:
+        trial = np.linalg.inv(np.linalg.cholesky(mat)).T
+    except np.linalg.LinAlgError:
+        return False
+    if not np.isfinite(trial).all():
+        return False
+    t = np.rint(trial * (56000.0 / np.abs(trial).sum(axis=0).max())).astype(np.int64)
+    check(int(t.min()) >= -60000 and int(t.max()) <= 60000, "pos30 t range")
+    norms = np.abs(t).sum(axis=0)
+    check(int(norms.max()) <= 60000, "pos30 t norm")
+    check(60000**2 * (1 << 30) < (1 << 63), "pos30 int64 matmul")
+    g = t.T @ (a @ t)
+    check(bool((g == g.T).all()), "pos30 g sym")
+    allnorms = int(norms.sum())
+    for i, row in enumerate(g.tolist()):
+        margin = 2 * row[i] - sum(map(abs, row))
+        cost = int(norms[i]) * allnorms
+        if 2 * margin <= cost:
+            return False
+    return True
+
+
+def exact_matmul_split_blas(A, B):
+    """Exact int64 matrix product A @ B via base-2^16 split IEEE-754 float64 DGEMM.
+    Proves every intermediate partial sum has absolute value < 2^52 regardless of summation order,
+    hence every operation is bit-for-bit exact in IEEE-754 binary64."""
+    base = 1 << 16
+    check(peak(B) < (1 << 20), "split_blas B peak")
+    max_b_l1 = int(np.abs(B).sum(axis=0).max())
+    A0 = A & (base - 1)
+    rem = A >> 16
+    A1 = rem & (base - 1)
+    A2 = rem >> 16
+    check(bool((A == A0 + (A1 << 16) + (A2 << 32)).all()), "split_blas A recon")
+    Bf = B.astype(np.float64)
+    res = np.zeros((A.shape[0], B.shape[1]), dtype=np.int64)
+    acc_bound = 0
+    for shift, Ak in ((0, A0), (16, A1), (32, A2)):
+        pk = peak(Ak)
+        if pk == 0:
+            continue
+        check(pk * max_b_l1 < (1 << 52), "split_blas IEEE-754 exactness bound")
+        acc_bound += (pk * max_b_l1) << shift
+        check(acc_bound < (1 << 62), "split_blas int64 accumulation bound")
+        pf = Ak.astype(np.float64) @ Bf
+        pi = pf.astype(np.int64)
+        check(bool((pf == pi.astype(np.float64)).all()), "split_blas integrality")
+        res += pi << shift
+    return res
+
+
+def positive_40_from_rounded(a, d):
+    """Exact certified PD test on symmetric int64 matrix `a` with |a| <= 2^40 and |a - M/scale| <= 1/2."""
+    check(a.shape == (d, d) and bool((a == a.T).all()), "pos40 sym")
+    h = peak(a)
+    check(0 < h <= (1 << 40), "pos40 peak")
+    mat = a.astype(np.float64) / h
+    try:
+        trial = np.linalg.inv(np.linalg.cholesky(mat)).T
+    except np.linalg.LinAlgError:
+        return False
+    if not np.isfinite(trial).all():
+        return False
+    scale_t = min(500000.0 / np.abs(trial).sum(axis=0).max(), 200000.0 / np.abs(trial).max())
+    t = np.rint(trial * scale_t).astype(np.int64)
+    norms = np.abs(t).sum(axis=0)
+    max_t_l1 = int(norms.max())
+    check(max_t_l1 <= 520000 and peak(t) <= 210000, "pos40 T bounds")
+    check(h * max_t_l1 < (1 << 62), "pos40 C bound")
+    C = exact_matmul_split_blas(a, t)
+    # Split C (|C| < 2^62) into four 16-bit limbs for exact T^T @ C:
+    base = 1 << 16
+    C0 = C & (base - 1)
+    r1 = C >> 16
+    C1 = r1 & (base - 1)
+    r2 = r1 >> 16
+    C2 = r2 & (base - 1)
+    C3 = r2 >> 16
+    check(bool((C == C0 + (C1 << 16) + (C2 << 32) + (C3 << 48)).all()), "pos40 C recon")
+    Tf = t.T.astype(np.float64)
+    parts = []
+    for shift, Ck in ((0, C0), (16, C1), (32, C2), (48, C3)):
+        pk = peak(Ck)
+        if pk == 0:
+            continue
+        check(max_t_l1 * pk < (1 << 52), "pos40 IEEE-754 exactness bound2")
+        pf = Tf @ Ck.astype(np.float64)
+        pi = pf.astype(np.int64)
+        check(bool((pf == pi.astype(np.float64)).all()), "pos40 integrality2")
+        parts.append((shift, pi))
+    allnorms = int(norms.sum())
+    # Exact Python-int Gershgorin check (with symmetry check against diagonal/row):
+    for i in range(d):
+        row = [0] * d
+        for shift, pi in parts:
+            prow = pi[i].tolist()
+            if shift == 0:
+                for j in range(d):
+                    row[j] += prow[j]
+            else:
+                for j in range(d):
+                    row[j] += prow[j] << shift
+        margin = 2 * row[i] - sum(map(abs, row))
+        cost = int(norms[i]) * allnorms
+        if 2 * margin <= cost:
+            return False
+    return True
+
+
+def round_3limb_pow2(c2, c1, c0, base_bits=21, target_bits=39):
+    """Carry-propagate exact M = c2*B^2 + c1*B + c0 (B = 2^base_bits) and round M / 2^shift
+    to int64 `a` with |a| <= 2^(target_bits+1) and exact error |a - M / 2^shift| <= 1/2."""
+    B = 1 << base_bits
+    q0, r0 = np.divmod(c0, B)
+    c1 = c1 + q0
+    c0 = r0
+    q1, r1 = np.divmod(c1, B)
+    c2 = c2 + q1
+    c1 = r1
+    check(int(c0.min()) >= 0 and int(c0.max()) < B, "3limb c0")
+    check(int(c1.min()) >= 0 and int(c1.max()) < B, "3limb c1")
+    max_c2 = peak(c2)
+    peak_hi = (max_c2 + 1) * (B * B)
+    shift = max(0, peak_hi.bit_length() - target_bits)
+    if shift == 0:
+        a = c2 * (B * B) + c1 * B + c0
+    elif shift < base_bits:
+        half = 1 << (shift - 1)
+        a = (c2 << (2 * base_bits - shift)) + (c1 << (base_bits - shift)) + ((c0 + half) >> shift)
+    elif shift < 2 * base_bits:
+        s1 = shift - base_bits
+        if s1 == 0:
+            a = (c2 << base_bits) + c1 + (c0 >= (B >> 1)).astype(np.int64)
+        else:
+            half1 = 1 << (s1 - 1)
+            a = (c2 << (2 * base_bits - shift)) + ((c1 + half1) >> s1)
+    else:
+        s2 = shift - 2 * base_bits
+        if s2 == 0:
+            a = c2 + (c1 >= (B >> 1)).astype(np.int64)
+        else:
+            half2 = 1 << (s2 - 1)
+            a = (c2 + half2) >> s2
+    check(peak(a) <= (1 << (target_bits + 1)), "3limb rounded peak")
+    return a.astype(np.int64), shift
+
+
+# =============================================================================
+# 4. Local (H1) verification (7,962 templates at c_s = 961/1000, c_t = 187/200)
+# =============================================================================
+
+
+def mirror(pattern):
+    exit_id, status, ring, tip = pattern
+    return (
+        (4 - exit_id) % 8,
+        tuple(status[(4 - i) % 8] for i in range(8)),
+        tuple(ring[(3 - i) % 8] for i in range(8)),
+        tuple(tip[(4 - i) % 8] for i in range(8)),
+    )
+
+
+def patterns():
+    possible = (0, 1, 2, 4, 7)
+    answer = set()
+    for east, north, west, south in product(possible, possible, possible, (0, 3, 5, 6)):
+        live = [east, 0, north, 0, west, 0, south, 0]
+        tip = tuple(int(bool(r & 4)) for r in live)
+        fixed = [0 if r == 0 else 1 if r == 7 else 2 for r in live]
+        choices = []
+        for i in (1, 3, 5, 7):
+            a, b = live[i - 1], live[(i + 1) % 8]
+            pair = (int(bool(a & 2)), int(bool(b & 1)))
+            opts = [(0, 0, 0)]
+            if any(pair):
+                opts.append((2, *pair))
+                if (not a or pair[0]) and (not b or pair[1]):
+                    opts.append((1, *pair))
+            choices.append(opts)
+        for decisions in product(*choices):
+            kinds = fixed[::]
+            links = [0] * 8
+            for i, (s, a, b) in zip((1, 3, 5, 7), decisions):
+                kinds[i] = s
+                links[i - 1], links[i] = a, b
+            if not (links[5] or links[6] or tip[6]):
+                kinds[6] = 0
+            for j in (0, 2, 4):
+                if kinds[j]:
+                    rec = (j, tuple(kinds), tuple(links), tip)
+                    answer.add(min(rec, mirror(rec)))
+    check(len(answer) == 7962 and sum(p[0] == 2 for p in answer) == 2696, "H1 pattern count")
+    return sorted(answer)
+
+
+def incoming(status, left, right, center, external, amp):
+    prodlist = [
+        [(0, F(1)), (1, (1 - 2 * a) * amp)] if a == b else [(2 if a else 3, amp)]
+        for a, b in external
+    ]
+    result = F(0)
+    for terms in product(*prodlist):
+        d = [CONJ[left], right, center]
+        val = F(1, DENOM[left])
+        for x, weight in terms:
+            d.append(x)
+            val *= weight
+        result += val * sphere(status, d.count(1), d.count(2), d.count(3))
+    return result
+
+
+def terminal_site(status, left, right, a, b, sign):
+    r = sign * F(1, 2 if status == 1 else 3)
+    if left == right == 0:
+        return F(int(a == b))
+    d = CONJ[left] if left else right
+    if d == 1:
+        return (1 - 2 * a) * r * int(a == b)
+    return 2 * r * int((a, b) == ((0, 1) if d == 2 else (1, 0))) / DENOM[left]
+
+
+@lru_cache(None)
+def factor(status, dl, dr, axial, center, tip, sign, reduce):
+    leaf = bool(status and not axial and dl + dr == 1 and reduce)
+    count = tip if axial else (1 if leaf else 2) if status else 0
+    basis = list(product((0, 1), repeat=count))
+    if count == 2 and status == 1:
+        basis.remove((1, 0))
+    dim = len(basis)
+    vals = []
+    for h in range(4 if center else 1):
+        for a, b in product(basis, repeat=2):
+            for l, r in product(range(1 + 3 * dl), range(1 + 3 * dr)):
+                if leaf:
+                    val = terminal_site(status, l, r, a[0], b[0], sign)
+                else:
+                    amp = sign * (F(3, 5) if tip else 1)
+                    val = incoming(status, l, r, h, zip(a, b), amp)
+                vals.append(val)
+    scale = lcm(*(v.denominator for v in vals))
+    scaled = [scale * x for x in vals]
+    check(all(v.denominator == 1 and abs(v) <= 200 for v in scaled), "factor int range")
+    arr = np.array([int(v) for v in scaled], dtype=np.int64)
+    return (tuple(sum(a) for a in basis), count, arr.reshape((-1, dim * dim, 1 + 3 * dl, 1 + 3 * dr)))
+
+
+@lru_cache(None)
+def block_indices(rows, split_k=4):
+    dims = [len(x) for x in rows]
+    n = sum(max(x) for x in rows)
+    reps = [
+        z for z in product(*[range(d) for d in dims])
+        if sum(row[i] for row, i in zip(rows, z)) == n // 2
+    ]
+    t = np.array(reps, dtype=np.int32).T
+
+    def encode(lo, hi):
+        code = np.zeros((len(reps), len(reps)), np.int32)
+        cap = 1
+        for k in range(lo, hi):
+            code = code * (dims[k] ** 2) + t[k, :, None] * dims[k] + t[k, None, :]
+            cap *= dims[k] ** 2
+        check(cap < (1 << 31), "block_indices int32 range")
+        return code.ravel()
+
+    return encode(0, split_k), encode(split_k, len(rows)), len(reps)
+
+
+def integral(pat, inversions, reduce):
+    out, status, links, tips = pat
+    pieces = [
+        factor(
+            a, links[i - 1], links[i], i % 2 == 0, bool(a and i in (0, 2, 4)),
+            tips[i], -1 if (inversions >> i) & 1 else 1, reduce,
+        )
+        for i, a in enumerate(status)
+    ]
+    check(sum(item[1] for item in pieces) <= 11, "H1 qubit cap")
+    ix, iy, d = block_indices(tuple(item[0] for item in pieces), 4)
+    t = [item[2] for item in pieces]
+    pp, qq = (961, 1000) if out == 2 else (187, 200)
+    terms = [((0, 0, 0), 30 * (qq - pp))]
+    for i, j in ((0, 2), (0, 4), (2, 4)):
+        if not (status[i] and status[j]):
+            continue
+        wt = 5 * qq - (0 if out in (i, j) else 3 * pp)
+        for c in (1, 2, 3):
+            h = [0, 0, 0]
+            h[i // 2], h[j // 2] = c, CONJ[c]
+            terms.append((tuple(h), wt * (2 // DENOM[c])))
+    pairs = [[chain(m, t[i + 1][0]) for m in t[i]] for i in range(0, 8, 2)]
+    ls, upper = {}, {}
+    for (a, b, c), w in terms:
+        left = chain(pairs[0][a], pairs[1][b])
+        upper[c] = upper.get(c, 0) + peak(left) * w
+        check(upper[c] < (1 << 63), "H1 left sum int64")
+        ls[c] = left * w if c not in ls else ls[c] + left * w
+    parts, mag = [], 0
+    for c, m in ls.items():
+        right = chain(pairs[2][c], pairs[3][0])
+        left = m.reshape(len(m), -1)
+        right = right.transpose(0, 2, 1).reshape(len(right), -1)
+        check(left.shape[1] == right.shape[1], "H1 join dim")
+        mag += peak(left) * peak(right) * left.shape[1]
+        parts.append((left, right))
+    check(mag < (1 << 63), "H1 total mag int64")
+    result = np.zeros((d * d,), dtype=np.int64)
+    for left, right in parts:
+        for k in range(0, len(ix), 32768):
+            sl = slice(k, k + 32768)
+            result[sl] += (left[ix[sl]] * right[iy[sl]]).sum(axis=1)
+    result = result.reshape(d, d)
+    check(bool((result == result.T).all()), "H1 sym")
+    return result
+
+
+def ring_check():
+    choices = (15, 60, 4, 17, 14, 12, 6, 19, 49, 51, 56)
+    pats = patterns()
+    for k, pat in enumerate(pats):
+        for reduce, mask in product((True, False), choices):
+            if positive_30(integral(pat, mask, reduce)):
+                break
+        else:
+            raise RuntimeError(f"H1 local inequality failed on pattern {k}: {pat}")
+    factor.cache_clear()
+    block_indices.cache_clear()
+    gc.collect()
+    print("H1 local rings certified:", len(pats), flush=True)
+
+
+# =============================================================================
+# 5. Local bridge-deletion patches (14-site, 8-site, 5-site, 4-neighbor ring)
+# =============================================================================
+
+
+def site_value(a, b, arcs, scale):
+    alts = [
+        [(0, F(1)), (1, (1 - 2 * i) * r)] if i == j else [(2 if i else 3, r)]
+        for i, j, r in zip(a, b, scale)
+    ]
+    w = F(0)
+    for terms in product(*alts):
+        t = list(arcs)
+        val = F(1)
+        for z, r in terms:
+            t.append(z)
+            val *= r
+        w += val * sphere(1, t.count(1), t.count(2), t.count(3))
+    return w
+
+
+@lru_cache(None)
+def site_tensor_ud(t, left, right, up, down, mark):
+    """Exact integer site tensor with separate up/down axes and singlet drop on (1, 1) corners."""
+    basis = list(product((0, 1), repeat=len(t)))
+    if len(t) == 2 and t[0] == t[1] and abs(t[0]) == 1:
+        basis.remove((1, 0))
+    shape = (len(basis) ** 2, 4**left, 4**right, 4**up, 4**down, 4**mark)
+    vals = []
+    for a, b in product(basis, repeat=2):
+        for l, r, u_i, d_i, h in product(*(range(z) for z in shape[1:])):
+            v = site_value(a, b, (CONJ[l], r, u_i, CONJ[d_i], h), t)
+            vals.append(v / (DENOM[l] * DENOM[d_i]))
+    D = lcm(*(v.denominator for v in vals))
+    scaled = [v * D for v in vals]
+    check(all(x.denominator == 1 and abs(x) < 1000000 for x in scaled), "site_tensor range")
+    arr = np.array([int(x) for x in scaled], dtype=np.int64).reshape(shape)
+    g = int(np.gcd.reduce(arr.ravel()))
+    if g > 1:
+        arr //= g
+    return tuple(sum(a) for a in basis), arr
+
+
+def certify_14site(name, s_L, r_02, r_21, lo_f, hi_f):
+    """Certify lo_f <= A <= hi_f on the 14-site (5x3 minus center) patch via 3-limb exact int64
+    + 40-bit order-independent split-BLAS Gershgorin PD test."""
+    b_bits = 21
+    B = 1 << b_bits
+    for label, flip_left, bf, sgn_test in (("lo", True, lo_f, 1), ("hi", False, hi_f, -1)):
+        sl = -1 if flip_left else 1
+        specs = [
+            ((sl * F(1), sl * F(1)), 0, 1, 1, 0, 0),
+            ((sl * r_21,),           0, 1, 1, 1, 0),
+            ((sl * F(1), sl * F(1)), 0, 1, 0, 1, 0),
+            ((sl * s_L,),            1, 0, 1, 0, 1),
+            ((),                     1, 1, 1, 1, 0),
+            ((sl * F(1),),           1, 1, 0, 1, 0),
+            ((),                     1, 1, 1, 0, 1),
+            ((r_02,),                1, 1, 0, 1, 0),
+            ((s_L,),                 0, 1, 1, 0, 1),
+            ((),                     1, 1, 1, 1, 0),
+            ((F(1),),                1, 1, 0, 1, 0),
+            ((F(1), F(1)),           1, 0, 1, 0, 0),
+            ((r_21,),                1, 0, 1, 1, 0),
+            ((F(1), F(1)),           1, 0, 0, 1, 0),
+        ]
+        sides = [site_tensor_ud(*sp) for sp in specs]
+        rows, planes = zip(*sides)
+
+        def col3(b, m, t):
+            b0, m0, t0 = b[:, :, :, :, 0, :], m[:, :, :, :, :, 0], t[:, :, :, 0, :, 0]
+            check(peak(m0) * peak(t0) * 4 < (1 << 63), "col3 mt")
+            mt = np.einsum("alruv,bxyu->ablxryv", m0, t0)
+            check(peak(b0) * peak(mt) * 4 < (1 << 63), "col3 bmt")
+            res = np.einsum("alrvh,bcijxyv->habclijrxy", b0, mt).reshape(
+                b0.shape[-1],
+                b0.shape[0] * m0.shape[0] * t0.shape[0],
+                b0.shape[1] * m0.shape[1] * t0.shape[1],
+                b0.shape[2] * m0.shape[2] * t0.shape[2],
+            )
+            g = int(np.gcd.reduce(res.ravel()))
+            return res // g if g > 1 else res
+
+        def col2(b, t):
+            b0, t0 = b[:, :, :, :, 0, :], t[:, :, :, 0, :, 0]
+            check(peak(b0) * peak(t0) * 4 < (1 << 63), "col2 bt")
+            res = np.einsum("alruh,bxyu->hablxry", b0, t0).reshape(
+                b0.shape[-1],
+                b0.shape[0] * t0.shape[0],
+                b0.shape[1] * t0.shape[1],
+                b0.shape[2] * t0.shape[2],
+            )
+            g = int(np.gcd.reduce(res.ravel()))
+            return res // g if g > 1 else res
+
+        Cm2 = col3(planes[0], planes[1], planes[2])[0]
+        Cm1 = col3(planes[3], planes[4], planes[5])
+        C0 = col2(planes[6], planes[7])
+        Cp1 = col3(planes[8], planes[9], planes[10])
+        Cp2 = col3(planes[11], planes[12], planes[13])[0]
+
+        tL, tR = [], []
+        for m in Cm1:
+            check(peak(Cm2) * peak(m) * 64 < (1 << 63), "14site tL")
+            tL.append((Cm2[:, 0, :] @ m.transpose(1, 0, 2).reshape(64, -1)).reshape(-1, 16))
+        for m in Cp1:
+            check(peak(m) * peak(Cp2) * 64 < (1 << 63), "14site tR")
+            tR.append((m.reshape(-1, 64) @ Cp2[:, :, 0].T).reshape(m.shape[0], 16, Cp2.shape[0]).transpose(0, 2, 1).reshape(-1, 16))
+        gL = gcd(*(int(np.gcd.reduce(x.ravel())) for x in tL))
+        if gL > 1:
+            tL = [x // gL for x in tL]
+        gR = gcd(*(int(np.gcd.reduce(x.ravel())) for x in tR))
+        if gR > 1:
+            tR = [x // gR for x in tR]
+
+        ix, iy, w = block_indices(rows, 6)
+        check(w == 1874, f"14site dim {w}")
+        pairs = {(0, 0, 0): 1}
+        for f0, g0 in ((0, 1), (1, 2), (0, 2)):
+            for k in (1, 2, 3):
+                j = [0, 0, 0]
+                j[f0], j[g0] = k, CONJ[k]
+                pairs[tuple(j)] = 2 // DENOM[k]
+
+        a_coef = 6 * (bf.denominator - bf.numerator)
+        b_coef = bf.denominator
+        c2 = np.zeros(w * w, dtype=np.int64)
+        c1 = np.zeros(w * w, dtype=np.int64)
+        c0 = np.zeros(w * w, dtype=np.int64)
+        mag2 = mag1 = mag0 = 0
+        for (x, y, z), wgt in pairs.items():
+            l = tL[x]
+            check(peak(C0[y]) * peak(tR[z]) * 16 < (1 << 63), "14site pm")
+            pm = np.einsum("aij,bj->abi", C0[y], tR[z]).reshape(-1, 16)
+            mult = sgn_test * (a_coef if (x == y == z == 0) else b_coef) * wgt
+            if mult == 0:
+                continue
+            l1, l0 = np.divmod(l, B)
+            p1, p0 = np.divmod(pm, B)
+            pl1, pl0, pp1, pp0 = peak(l1), peak(l0), peak(p1), peak(p0)
+            mag2 += abs(mult) * pl1 * pp1 * 16
+            mag1 += abs(mult) * (pl1 * pp0 + pl0 * pp1) * 16
+            mag0 += abs(mult) * pl0 * pp0 * 16
+            check(max(mag2, mag1, mag0) < (1 << 62), "14site 3limb overflow")
+            for st in range(0, w * w, 65536):
+                slc = slice(st, st + 65536)
+                ixs, iys = ix[slc], iy[slc]
+                L1, L0 = l1[ixs], l0[ixs]
+                P1, P0 = p1[iys], p0[iys]
+                c2[slc] += mult * (L1 * P1).sum(axis=1)
+                c1[slc] += mult * ((L1 * P0).sum(axis=1) + (L0 * P1).sum(axis=1))
+                c0[slc] += mult * (L0 * P0).sum(axis=1)
+
+        a_mat, _ = round_3limb_pow2(c2.reshape(w, w), c1.reshape(w, w), c0.reshape(w, w), b_bits, 39)
+        check(positive_40_from_rounded(a_mat, w), f"14site {name} {label} PD failed")
+    r_osc = certify_log_ratio(hi_f, lo_f)
+    print(f"patch 14-site {name}: [{lo_f}, {hi_f}], osc <= {r_osc}", flush=True)
+    return lo_f, hi_f, r_osc
+
+
+def certify_8site(name, s_L, r_ct, r_tm, lo_f, hi_f):
+    """Certify lo_f <= A <= hi_f on the 8-site (3x3 minus center) patch."""
+    p = F(3, 5)
+    for label, mask, bf, sgn_test in (("lo", 15, lo_f, 1), ("hi", 0, hi_f, -1)):
+        a, b, c, d, e, f, g, h, i = tuple((-1) ** ((mask >> k) & 1) for k in range(9))
+        specs = [
+            ((a * s_L, b * p), 0, 1, 0, 0, 1),
+            ((c * F(1),),      1, 1, 1, 0, 0),
+            ((d * p, d * r_ct), 0, 1, 0, 1, 0),
+            ((),               1, 1, 1, 0, 1),
+            ((e * r_tm,),      1, 1, 0, 1, 0),
+            ((f * F(1),),      1, 1, 1, 0, 0),
+            ((g * p, g * r_ct), 1, 0, 0, 1, 0),
+            ((h * p, i * s_L), 1, 0, 0, 0, 1),
+        ]
+        sides = [site_tensor_ud(*sp) for sp in specs]
+        rows, planes = zip(*sides)
+
+        def ends(t):
+            return t[:, :, :, 0, 0, :].transpose(3, 0, 1, 2)
+
+        def join(x, y):
+            x0, y0 = x[:, :, :, :, 0, :], y[:, :, :, 0, :, 0]
+            check(peak(x0) * peak(y0) * 4 < (1 << 63), "8site join")
+            u = np.einsum("alruh,bxyu->hablxry", x0, y0)
+            return u.reshape(x0.shape[-1], x0.shape[0] * y0.shape[0], x0.shape[1] * y0.shape[1], x0.shape[2] * y0.shape[2])
+
+        L = ends(planes[0])
+        X = join(planes[1], planes[2])[0]
+        C = join(planes[3], planes[4])
+        Y = join(planes[5], planes[6])[0]
+        R = ends(planes[7])
+        ix, iy, w = block_indices(rows, 4)
+        check(w == 462, f"8site dim {w}")
+        tL = [chain(l, X)[:, 0, :] for l in L]
+        tR = [chain(Y, z) for z in R]
+        pairs = {(0, 0, 0): 1}
+        for f0, g0 in ((0, 1), (1, 2), (0, 2)):
+            for k in (1, 2, 3):
+                j = [0, 0, 0]
+                j[f0], j[g0] = k, CONJ[k]
+                pairs[tuple(j)] = 2 // DENOM[k]
+        Z = np.zeros(w * w, dtype=np.int64)
+        V = np.zeros_like(Z)
+        mag = 0
+        for (x, y, z), wgt in pairs.items():
+            l = tL[x]
+            pm = chain(C[y], tR[z])[:, :, 0]
+            mag += peak(l) * peak(pm) * l.shape[1] * wgt
+            check(mag < (1 << 63), "8site int64")
+            u = ((l[ix] * pm[iy]).sum(axis=1)) * wgt
+            if x == y == z == 0:
+                Z += u
+            else:
+                V += u
+        Z, V = Z.reshape(w, w), V.reshape(w, w)
+        div = gcd(int(np.gcd.reduce(Z.ravel())), int(np.gcd.reduce(V.ravel())))
+        check(div > 0, "8site gcd")
+        Z //= div
+        V //= div
+        ac = 6 * (bf.denominator - bf.numerator)
+        bc = bf.denominator
+        check(abs(ac) * peak(Z) + bc * peak(V) < (1 << 63), "8site M int64")
+        check(positive_30(sgn_test * (ac * Z + bc * V)), f"8site {name} {label} PD failed")
+    r_osc = certify_log_ratio(hi_f, lo_f)
+    print(f"patch 8-site {name}: [{lo_f}, {hi_f}], osc <= {r_osc}", flush=True)
+    return lo_f, hi_f, r_osc
+
+
+def certify_5site_row2(lo_f, hi_f):
+    """Certify lo_f <= A <= hi_f on the 5-site Row 2 patch (s = 2/5, dim = 66)."""
+    p = F(3, 5)
+    for label, sgn, bf, sgn_test in (("lo", (-1, -1, -1, -1, 1, 1, 1, 1, 1), lo_f, 1), ("hi", (1,) * 9, hi_f, -1)):
+        specs = [
+            ((sgn[0] * F(2, 5), sgn[1] * p), 0, 1, 0, 0, 1),
+            ((sgn[2] * F(1), sgn[2] * F(1)), 1, 1, 0, 0, 0),
+            ((sgn[4] * F(1),),               1, 1, 0, 0, 1),
+            ((sgn[5] * F(1), sgn[5] * F(1)), 1, 1, 0, 0, 0),
+            ((sgn[7] * p, sgn[8] * F(2, 5)), 1, 0, 0, 0, 1),
+        ]
+        sides = [site_tensor_ud(*sp) for sp in specs]
+        rows = tuple(x[0] for x in sides)
+        pl = [x[1][:, :, :, 0, 0, :].transpose(3, 0, 1, 2) for x in sides]
+        ix, iy, w = block_indices(rows, 2)
+        check(w == 66, f"5site dim {w}")
+        tL = [chain(m, pl[1][0])[:, 0, :] for m in pl[0]]
+        tR = [chain(pl[3][0], m) for m in pl[4]]
+        pairs = {(0, 0, 0): 1}
+        for f0, g0 in ((0, 1), (1, 2), (0, 2)):
+            for k in (1, 2, 3):
+                j = [0, 0, 0]
+                j[f0], j[g0] = k, CONJ[k]
+                pairs[tuple(j)] = 2 // DENOM[k]
+        Z = np.zeros(w * w, dtype=np.int64)
+        V = np.zeros_like(Z)
+        mag = 0
+        for (x, y, z), wgt in pairs.items():
+            l = tL[x]
+            pm = chain(pl[2][y], tR[z])[:, :, 0]
+            mag += peak(l) * peak(pm) * l.shape[1] * wgt
+            check(mag < (1 << 63), "5site int64")
+            u = ((l[ix] * pm[iy]).sum(axis=1)) * wgt
+            if x == y == z == 0:
+                Z += u
+            else:
+                V += u
+        Z, V = Z.reshape(w, w), V.reshape(w, w)
+        div = gcd(int(np.gcd.reduce(Z.ravel())), int(np.gcd.reduce(V.ravel())))
+        Z //= div
+        V //= div
+        ac = 6 * (bf.denominator - bf.numerator)
+        bc = bf.denominator
+        check(abs(ac) * peak(Z) + bc * peak(V) < (1 << 63), "5site M int64")
+        check(positive_30(sgn_test * (ac * Z + bc * V)), f"5site {label} PD failed")
+    r_osc = certify_log_ratio(hi_f, lo_f)
+    print(f"patch 5-site Row 2: [{lo_f}, {hi_f}], osc <= {r_osc}", flush=True)
+    return lo_f, hi_f, r_osc
+
+
+def certify_4nbr_ring(lo_q, hi_q):
+    """Certify quadratic part lo_q <= 1 + (1/3) sum_{i<j} n_i.n_j <= hi_q on the 8-site 4-nbr ring (dim = 262)."""
+    p = F(3, 5)
+    for label, signs, bf, sgn_test in (("lo", (1, 1, 1, -1, -1, -1, -1, 1), lo_q, 1), ("hi", (1,) * 8, hi_q, -1)):
+        pieces = []
+        for i in range(8):
+            sp = ((signs[i] * p,), 1, 1, 0, 0, 1) if i % 2 == 0 else ((signs[i] * F(1), signs[i] * F(1)), 1, 1, 0, 0, 0)
+            r, arr = site_tensor_ud(*sp)
+            pieces.append((r, arr[:, :, :, 0, 0, :].transpose(3, 0, 1, 2)))
+        rows = tuple(x[0] for x in pieces)
+        t = [x[1] for x in pieces]
+        ix, iy, w = block_indices(rows, 4)
+        check(w == 262, f"4nbr dim {w}")
+        pairs_r = [[chain(m, t[i + 1][0]) for m in t[i]] for i in range(0, 8, 2)]
+        terms = [((0, 0, 0, 0), 1)]
+        for a, b in ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)):
+            for c in (1, 2, 3):
+                h_t = [0, 0, 0, 0]
+                h_t[a], h_t[b] = c, CONJ[c]
+                terms.append((tuple(h_t), 2 // DENOM[c]))
+        Z = np.zeros(w * w, dtype=np.int64)
+        V = np.zeros_like(Z)
+        mag = 0
+        for (h0, h1, h2, h3), wgt in terms:
+            left = chain(pairs_r[0][h0], pairs_r[1][h1])
+            right = chain(pairs_r[2][h2], pairs_r[3][h3])
+            lm = left.reshape(len(left), -1)
+            rm = right.transpose(0, 2, 1).reshape(len(right), -1)
+            mag += peak(lm) * peak(rm) * lm.shape[1] * wgt
+            check(mag < (1 << 63), "4nbr int64")
+            u = ((lm[ix] * rm[iy]).sum(axis=1)) * wgt
+            if h0 == h1 == h2 == h3 == 0:
+                Z += u
+            else:
+                V += u
+        Z, V = Z.reshape(w, w), V.reshape(w, w)
+        div = gcd(int(np.gcd.reduce(Z.ravel())), int(np.gcd.reduce(V.ravel())))
+        Z //= div
+        V //= div
+        ac = 6 * (bf.denominator - bf.numerator)
+        bc = bf.denominator
+        check(abs(ac) * peak(Z) + bc * peak(V) < (1 << 63), "4nbr M int64")
+        check(positive_30(sgn_test * (ac * Z + bc * V)), f"4nbr {label} PD failed")
+    q4 = F(3, 5) ** 4 / 5
+    lo_full, hi_full = lo_q - q4, hi_q + q4
+    r_osc = certify_log_ratio(hi_full, lo_full)
+    print(f"patch 4-nbr ring: [{lo_full}, {hi_full}], osc <= {r_osc}", flush=True)
+    return lo_full, hi_full, r_osc
+
+
+# =============================================================================
+# 6. Exact integer walk barriers (terminal, return_mass, ray_upper, bare_walk)
+# =============================================================================
+
+D = ((1, 0), (-1, 0), (0, 1), (0, -1))
+Z_GRID = 1 << 26
+
+
+def up(a):
+    return ceil(a * Z_GRID)
+
+
+@lru_cache(None)
+def histories(m):
+    keys = [((0, 0),)]
+    index = {keys[0]: 0}
+    table, flags = [], []
+    for path in keys:
+        r = (0, 0) in path[1:]
+        block = set()
+        for i, j in pairwise(path):
+            if i == (0, 0):
+                block.add(j)
+            if j == (0, 0):
+                block.add(i)
+        to, ty = [], []
+        for dx, dy in D:
+            if (dx, dy) in block:
+                to.append(0)
+                ty.append(3)
+                continue
+            nxt = [(0, 0)]
+            for k, (x, y) in enumerate(path, 1):
+                x -= dx
+                y -= dy
+                if k + abs(x) + abs(y) > m:
+                    break
+                nxt.append((x, y))
+            h = tuple(nxt)
+            if h not in index:
+                index[h] = len(keys)
+                keys.append(h)
+            to.append(index[h])
+            ty.append(2 if r else 0 if len(path) > 1 and path[1] == (-dx, -dy) else 1)
+        table.append(to)
+        flags.append(ty)
+    start = tuple(table[0])
+    table[0] = [0] * 4
+    flags[0] = [3] * 4
+    return keys, start, np.asarray(table, dtype=np.int32), np.asarray(flags, dtype=np.int32)
+
+
+@lru_cache(None)
+def boxes(R):
+    points = list(product(range(-R, R + 1), repeat=2))
+    idx = {p: i for i, p in enumerate(points)}
+    n = len(points)
+    dest = np.empty((4, n), np.int32)
+    wall = np.empty((4, n), bool)
+    miss = np.full(n, 4, np.int32)
+    for i, (x, y) in enumerate(points):
+        for j, (dx, dy) in enumerate(D):
+            b, c = x + dx, y + dy
+            dest[j, i] = idx[max(-R, min(R, b)), max(-R, min(R, c))]
+            wall[j, i] = x * dx + y * dy == -R
+            if b == c == 0:
+                miss[i] = j
+    return points, idx, dest, [np.flatnonzero(row) for row in wall], miss
+
+
+def terminal(m, t, w_s, w_t, label=""):
+    """Exact int64 terminal barrier verifying a_i >= sum_e w(i,e) t^{dx(e)} a_{i'}."""
+    paths, start, succ, kind = histories(m)
+    w = [w_s, w_t, F(1, 5), F(0)]
+    n = len(paths)
+    coef = np.array([[up(a * t**dx) for dx, _ in D] for a in w], dtype=np.int64)
+    check(0 <= int(coef.min()) and int(coef.max()) <= Z_GRID, "terminal coef range")
+    check(4 * 32 * Z_GRID**2 + Z_GRID < (1 << 63), "terminal int64 range")
+    c = coef[kind, np.arange(4)]
+    end = [i for i, p in enumerate(paths) if i and all(x < 0 for x, _ in p[1:])]
+    a = np.full(n, Z_GRID, dtype=np.int64)
+    a[0] = 0
+    for j in range(201):
+        check(0 <= int(a.min()) and int(a.max()) <= 32 * Z_GRID, "terminal state range")
+        b = ((c * a[succ]).sum(axis=1) + Z_GRID - 1) // Z_GRID
+        if bool((b <= a).all()):
+            break
+        a = b
+    else:
+        raise RuntimeError(f"terminal barrier failed: {label}")
+    lo = int(min(a[end]))
+    hi = int(max(a[list(start)]))
+    check(lo > 0 and int(a[0]) == 0, "terminal lo > 0")
+    D_val = t * F(hi, lo)
+    print(f"terminal {label} (m={m}, t={t}): {n} states, {j} iters, D={float(D_val):.6f}", flush=True)
+    return D_val
+
+
+def marks(paths, kind, h, alpha, beta, mscale=100000):
+    k = np.zeros((5, len(paths), 4), dtype=np.int64)
+    for i, path in enumerate(paths[1:], 1):
+        back = D.index(path[1])
+        for j in range(4):
+            if kind[i, j] >= 2:
+                continue
+            for mask in range(5):
+                for b, c in combinations(range(4), 2):
+                    if back in (b, c) or mask in (b, c):
+                        continue
+                    wt = (beta if j in (b, c) else alpha) * (1 if b ^ c == 1 else h)
+                    check((wt * mscale).denominator == 1, "marks integrality")
+                    k[mask, i, j] += int(wt * mscale)
+    return k
+
+
+def solve_supersol_p(nt, ns, layers, blk, v_id, pv):
+    """Propose p via Collatz-accelerated float64, then verify exact int64 supersolution."""
+    slack = 1.5 / Z_GRID
+    pvf = pv / Z_GRID
+    layers_f = [(r, c, bd, aa / Z_GRID) for r, c, bd, aa in layers]
+    pf = np.zeros((nt, ns), dtype=np.float64)
+    pf[v_id, 1:] = pvf
+    prev_d = None
+    for it in range(220):
+        zf = np.full_like(pf, slack)
+        zf[:, 0] = 0.0
+        for rows, cols, bd, aaf in layers_f:
+            x = pf[rows, cols]
+            x[bd] = np.maximum(x[bd], pf[bd[:, None], cols])
+            zf += aaf * x
+        zf[blk, :] = 0.0
+        zf[v_id, 1:] = pvf
+        d = zf - pf
+        pf = zf
+        if it >= 25 and prev_d is not None:
+            mask = prev_d > 1e-13
+            if not mask.any():
+                break
+            rho = float(np.max(d[mask] / prev_d[mask]))
+            if rho < 0.995 and float(d.max()) < 1e-4:
+                pf = pf + np.maximum(d, 0.0) * (1.05 / (1.0 - rho))
+                pf[blk, :] = 0.0
+                pf[v_id, 1:] = pvf
+                break
+        prev_d = d
+    p = np.ceil(pf * Z_GRID).astype(np.int64)
+    p[:, 0] = 0
+    p[blk, :] = 0
+    p[v_id, 1:] = pv
+    for _ in range(120):
+        check(int(p.min()) >= 0 and int(p.max()) <= 32 * Z_GRID, "p range")
+        z = np.zeros_like(p)
+        for rows, cols, bd, aa in layers:
+            x = p[rows, cols]
+            x[bd] = np.maximum(x[bd], p[bd[:, None], cols])
+            z += aa * x
+        z = (z + Z_GRID - 1) // Z_GRID
+        z[blk, :] = 0
+        z[v_id, 1:] = pv
+        if bool((z <= p).all()):
+            break
+        p = np.maximum(p, z)
+    else:
+        raise RuntimeError("p supersolution failed")
+    check(bool(np.all(p[:, 0] == 0)), "p sentinel")
+    return p
+
+
+def return_mass(R=13, q=F(33, 25), m=8, h=F(33, 20), cs=F(495, 499), alpha=F(67, 500), beta=F(67, 200)):
+    """Exact int64 certified marked-return contraction constant K."""
+    mscale = 100000
+    paths, start, succ, kind = histories(m)
+    points, idx, dest, wall, miss = boxes(R)
+    nt, ns = len(points), len(paths)
+    ks = marks(paths, kind, h, alpha, beta, mscale)
+    w = [1 / (3 * cs), 1 / (3 * cs), F(1, 5), F(0)]
+    c0, v = idx[0, 0], idx[1, 0]
+    a0 = (idx[-1, 0], start[1])
+    a1 = (idx[0, 1], start[2])
+    check(8 * 32 * Z_GRID**2 + Z_GRID < (1 << 63), "return_mass int64 range")
+    opposite, perpendicular = {}, {}
+    slack = 1.5 / Z_GRID
+
+    for ai in range(4):
+        tx, ty = D[ai]
+        pv = up(q**tx)
+        layers_p, layers_all = [], []
+        for j, (dx, dy) in enumerate(D):
+            s = q ** (-tx * dx - ty * dy)
+            raw = np.array([up(z * s) for z in w], dtype=np.int64)[kind[:, j]]
+            aa = np.array([up(z * s) for z in [F(1, 3), F(1, 3), F(1, 5), F(0)]], dtype=np.int64)[kind[:, j]]
+            bb = np.array([up(z) for z in w], dtype=np.int64)[kind[:, j]]
+            kk = ks[miss, :, j]
+            check(0 <= int(kk.min()) and int(kk.max()) <= 2 * mscale, "marks bound")
+            check(2 * mscale * Z_GRID < (1 << 63), "cc product range")
+            cc = (kk * raw + mscale - 1) // mscale
+            check(all(0 <= int(arr.min()) and int(arr.max()) <= Z_GRID for arr in (aa, bb, cc, raw)), "coef range")
+            rows_j, cols_j, bd_j = dest[j, :, None], succ[:, j], wall[j]
+            layers_p.append((rows_j, cols_j, bd_j, aa))
+            layers_all.append((rows_j, cols_j, bd_j, aa, bb, cc))
+
+        p = solve_supersol_p(nt, ns, layers_p, [c0], v, pv)
+        su_int = np.zeros_like(p)
+        for rows, cols, bd, aa, bb, cc in layers_all:
+            x = p[rows, cols]
+            x[bd] = np.maximum(x[bd], p[bd[:, None], cols])
+            su_int += cc * x
+        su_f = su_int.astype(np.float64) / (Z_GRID * Z_GRID) + slack
+        su_f[:, 0] = 0.0
+        bbf_list = [(r, c, bd, bb / Z_GRID) for r, c, bd, _, bb, _ in layers_all]
+
+        uf = np.zeros((nt, ns), dtype=np.float64)
+        prev_d = None
+        for it in range(300):
+            yf = su_f.copy()
+            for rows, cols, bd, bbf in bbf_list:
+                b = uf[rows, cols]
+                b[bd] = np.maximum(b[bd], uf[bd[:, None], cols])
+                yf += bbf * b
+            yf[[c0, v], :] = 0.0
+            d = yf - uf
+            uf = yf
+            if it >= 40 and prev_d is not None:
+                mask = prev_d > 1e-13
+                if not mask.any():
+                    break
+                rho = float(np.max(d[mask] / prev_d[mask]))
+                if rho < 0.995 and float(d.max()) < 1e-4:
+                    uf = uf + np.maximum(d, 0.0) * (1.05 / (1.0 - rho))
+                    uf[[c0, v], :] = 0.0
+                    break
+            prev_d = d
+        u = np.ceil(uf * Z_GRID).astype(np.int64)
+        u[:, 0] = 0
+        u[[c0, v], :] = 0
+        for _ in range(120):
+            check(int(u.min()) >= 0 and int(u.max()) <= 32 * Z_GRID, "u range")
+            y = su_int.copy()
+            for rows, cols, bd, aa, bb, cc in layers_all:
+                b = u[rows, cols]
+                b[bd] = np.maximum(b[bd], u[bd[:, None], cols])
+                y += bb * b
+            y = (y + Z_GRID - 1) // Z_GRID
+            y[[c0, v], :] = 0
+            if bool((y <= u).all()):
+                break
+            u = np.maximum(u, y)
+        else:
+            raise RuntimeError("u supersolution failed")
+
+        # Independent simultaneous exact int64 check of BOTH barriers together:
+        check(int(p.min()) >= 0 and int(u.min()) >= 0 and max(int(p.max()), int(u.max())) <= 32 * Z_GRID, "final pu range")
+        z_chk = np.zeros_like(p)
+        y_chk = np.zeros_like(u)
+        for rows, cols, bd, aa, bb, cc in layers_all:
+            x = p[rows, cols]
+            b = u[rows, cols]
+            x[bd] = np.maximum(x[bd], p[bd[:, None], cols])
+            b[bd] = np.maximum(b[bd], u[bd[:, None], cols])
+            z_chk += aa * x
+            y_chk += bb * b + cc * x
+        z_chk = (z_chk + Z_GRID - 1) // Z_GRID
+        y_chk = (y_chk + Z_GRID - 1) // Z_GRID
+        z_chk[c0, :] = 0
+        z_chk[v, 1:] = pv
+        y_chk[[c0, v], :] = 0
+        check(bool((z_chk <= p).all()) and bool((y_chk <= u).all()), "final simultaneous barrier failed")
+        check(bool(np.all(p[:, 0] == 0)) and bool(np.all(u[:, 0] == 0)), "final sentinel")
+        opposite[ai] = F(int(u[a0]), Z_GRID)
+        perpendicular[ai] = F(int(u[a1]), Z_GRID) / h
+
+    K = max(
+        max((opposite[a] + opposite[b]) / 2 for a, b in ((0, 1), (2, 2), (3, 3))),
+        max((perpendicular[a] + perpendicular[b]) / 2 for a, b in ((0, 2), (1, 3))),
+    )
+    print(f"return_mass (q={q}, h={h}): K = {K} ({float(K):.6f})", flush=True)
+    return K
+
+
+def ray_upper(ws, wt, k_del, m=8, r_box=10, label=""):
+    """Exact int64 clipped walk upper bound on C_LR and C_LD with {(0, -j) : 0 <= j <= k_del} deleted.
+    Only strictly interior deleted vertices (0 <= j <= min(k_del, r_box - 1)) have singleton
+    clipping preimages in [-r_box, r_box]^2 and may be zeroed in blk."""
+    check(r_box >= 2, "ray_upper r_box >= 2")
+    paths, start, succ, kind = histories(m)
+    points, idx, dest, wall, _ = boxes(r_box)
+    nt, ns = len(points), len(paths)
+    k_eff = min(k_del, r_box - 1)
+    blk_pts = [(0, -j) for j in range(0, k_eff + 1)]
+    check(all(abs(px) < r_box and abs(py) < r_box for px, py in blk_pts), "strictly interior ray blk")
+    blk = [idx[pt] for pt in blk_pts]
+    w = [ws, wt, F(1, 5), F(0)]
+    layers = []
+    for j in range(4):
+        aa = np.array([up(val) for val in w], dtype=np.int64)[kind[:, j]]
+        check(0 <= int(aa.min()) and int(aa.max()) <= Z_GRID, "ray aa")
+        layers.append((dest[j, :, None], succ[:, j], wall[j], aa))
+    res = {}
+    for key, u_pt, v_pt, st_dir in (("LR", (-1, 0), (1, 0), 1), ("LD", (-1, 0), (0, 1), 1), ("DL", (0, 1), (-1, 0), 2)):
+        p = solve_supersol_p(nt, ns, layers, blk, idx[v_pt], Z_GRID)
+        res[key] = F(int(p[idx[u_pt], start[st_dir]]), Z_GRID)
+    c_opp = res["LR"]
+    c_perp = min(res["LD"], res["DL"])
+    a_hi = 1 + (2 * c_perp + c_opp) / 3
+    print(f"ray_upper {label} (k_del={k_del}, blk=0..{k_eff}, r_box={r_box}): C_opp<={float(c_opp):.5f}, C_perp<={float(c_perp):.5f}, A_hi<={float(a_hi):.5f}", flush=True)
+    return c_opp, c_perp, a_hi
+
+
+def bridge_lower_trails_exact(l_max, w_s, w_t, r_box=8):
+    """Exact rational lower bound on A = 1 + (2 C_LD + C_LR)/3 from intact trails of length <= l_max
+    staying inside [-r_box, r_box]^2 and avoiding the deleted ray {(0, y) : y <= 0}."""
+    w_grid = 2 * r_box + 5
+    off = r_box + 2
+
+    def enc(x, y):
+        return (x + off) * w_grid + (y + off)
+
+    blocked = {enc(0, y) for y in range(-r_box - 2, 1)}
+    for i in range(w_grid):
+        blocked.add(i)
+        blocked.add((w_grid - 1) * w_grid + i)
+        blocked.add(i * w_grid)
+        blocked.add(i * w_grid + w_grid - 1)
+    moves = (1, -1, w_grid, -w_grid)
+    c0 = enc(0, 0)
+    scale = 10**6
+    ws_i = floor(w_s * scale)
+    wt_i = floor(w_t * scale)
+    wr_i = scale // 5
+    check(ws_i > 0 and wt_i > 0, "bridge_lower weights")
+
+    def count_pair(u, v):
+        u0, v0 = enc(*u), enc(*v)
+        vx, vy = divmod(v0, w_grid)
+        vis = [0] * (w_grid * w_grid)
+        vis[u0] = 1
+        used_e = set()
+        by_len = [0] * (l_max + 1)
+        init_dir = u0 - c0
+
+        def dfs(curr, prev_dir, length, wt):
+            if curr == v0:
+                by_len[length] += wt
+                return
+            if length == l_max:
+                return
+            rem = l_max - length
+            cx, cy = divmod(curr, w_grid)
+            if abs(cx - vx) + abs(cy - vy) > rem:
+                return
+            revisit = vis[curr] > 1
+            for d in moves:
+                nxt = curr + d
+                if nxt in blocked:
+                    continue
+                ek = (curr, nxt) if curr < nxt else (nxt, curr)
+                if ek in used_e:
+                    continue
+                sw = wr_i if revisit else (ws_i if d == prev_dir else wt_i)
+                used_e.add(ek)
+                vis[nxt] += 1
+                dfs(nxt, d, length + 1, wt * sw)
+                vis[nxt] -= 1
+                used_e.remove(ek)
+
+        dfs(u0, init_dir, 0, 1)
+        return sum(F(by_len[k], scale**k) for k in range(1, l_max + 1))
+
+    c_ld = count_pair((-1, 0), (0, 1))
+    c_lr = count_pair((-1, 0), (1, 0))
+    return 1 + (2 * c_ld + c_lr) / 3
+
+
+# =============================================================================
+# 7. Exact lower-bound assembly (all heights H >= 1, Passes 1-5, Base 2x2)
+# =============================================================================
+
+
+# ---- NEW C5 (README section C): four-factor minimum. Exact rational arithmetic only. -------------------------------------------
+# Lemma C. For u_1..u_4 in R^3 with |u_i| <= 1: int prod_i (1 + n.u_i) dn >= 1/3 (dn = normalized area on S^2).
+# Reduction (README C): A is affine in each u_i, so its minimum is at unit vectors. Fix unit u_1, u_2, u_3 with x = u_2.u_3,
+# y = u_1.u_3, z = u_1.u_2. Sphere moments E n_i n_j = d_ij/3, E n_i n_j n_k n_l = (d_ij d_kl + d_ik d_jl + d_il d_jk)/15 give
+#   A = A3 + B.u_4,  A3 = 1 + (x+y+z)/3,  B = a_1 u_1 + a_2 u_2 + a_3 u_3,  a_1 = 1/3 + x/15, a_2 = 1/3 + y/15, a_3 = 1/3 + z/15,
+# so A >= A3 - |B| with |B|^2 = sum_ij a_i a_j G_ij (G the Gram matrix), and A3 - c >= 1/2 - c > 0 since x+y+z >= -3/2.
+# Hence A >= c follows from g(x,y,z) = (A3 - c)^2 - |B|^2 >= 0, which is proved below on the whole cube [-1,1]^3 by Bernstein
+# expansion with exact bisection (all Bernstein coefficients of a sub-box >= 0 implies g >= 0 on it).
+
+def _pmul(p, q):
+    r = {}
+    for e1, c1 in p.items():
+        for e2, c2 in q.items():
+            e = tuple(a + b for a, b in zip(e1, e2))
+            r[e] = r.get(e, 0) + c1 * c2
+    return {e: c for e, c in r.items() if c != 0}
+
+
+def _padd(*ps):
+    r = {}
+    for p in ps:
+        for e, c in p.items():
+            r[e] = r.get(e, 0) + c
+    return {e: c for e, c in r.items() if c != 0}
+
+
+def _pconst(c):
+    return {(0, 0, 0): F(c)}
+
+
+def _pvar(i, c=1):
+    e = [0, 0, 0]
+    e[i] = 1
+    return {tuple(e): F(c)}
+
+
+def four_factor_g(c):
+    """g = (A3 - c)^2 - sum_ij a_i a_j G_ij as an exact polynomial in (x, y, z) = (u2.u3, u1.u3, u1.u2)."""
+    x, y, z = _pvar(0), _pvar(1), _pvar(2)
+    A3c = _padd(_pconst(1 - F(c)), _pvar(0, F(1, 3)), _pvar(1, F(1, 3)), _pvar(2, F(1, 3)))
+    a = [_padd(_pconst(F(1, 3)), _pvar(i, F(1, 15))) for i in range(3)]
+    # Gram entries: G_11 = G_22 = G_33 = 1, G_12 = z, G_13 = y, G_23 = x
+    G = {(0, 0): _pconst(1), (1, 1): _pconst(1), (2, 2): _pconst(1), (0, 1): z, (0, 2): y, (1, 2): x}
+    B2 = {}
+    for i in range(3):
+        for j in range(3):
+            gij = G[(min(i, j), max(i, j))]
+            B2 = _padd(B2, _pmul(_pmul(a[i], a[j]), gij))
+    return _padd(_pmul(A3c, A3c), {e: -v for e, v in B2.items()})
+
+
+def _bernstein_min(poly, box, deg):
+    """Exact minimum Bernstein coefficient of poly on box = ((lo, hi),)*3, tensor degree deg = (d0, d1, d2)."""
+    # substitute x_i = lo_i + (hi_i - lo_i) t_i
+    q = {}
+    for e, c in poly.items():
+        term = {(0, 0, 0): c}
+        for i in range(3):
+            lo, hi = box[i]
+            lin = {tuple(1 if k == i else 0 for k in range(3)): hi - lo}
+            lin[(0, 0, 0)] = lo
+            for _ in range(e[i]):
+                term = _pmul(term, lin)
+        q = _padd(q, term)
+    best = None
+    for I in range(deg[0] + 1):
+        for J in range(deg[1] + 1):
+            for K in range(deg[2] + 1):
+                b = F(0)
+                for (i, j, k), c in q.items():
+                    if i <= I and j <= J and k <= K:
+                        b += c * F(comb(I, i) * comb(J, j) * comb(K, k), comb(deg[0], i) * comb(deg[1], j) * comb(deg[2], k))
+                if best is None or b < best:
+                    best = b
+    return best
+
+
+def four_factor_min(c=F(1, 3), max_depth=12):
+    """Certify int prod_{i<=4} (1 + n.u_i) dn >= c for all |u_i| <= 1 (Lemma C). Returns the number of boxes used."""
+    check(F(1, 2) - F(c) > 0, "four-factor: A3 - c > 0 needs c < 1/2 (A3 >= 1/2 since x+y+z >= -3/2)")
+    g = four_factor_g(c)
+    deg = tuple(max(e[i] for e in g) for i in range(3))
+    check(all(d <= 2 for d in deg), "four-factor: degree <= 2 per variable")
+    stack = [(((F(-1), F(1)),) * 3, 0)]
+    boxes = 0
+    while stack:
+        box, depth = stack.pop()
+        boxes += 1
+        if _bernstein_min(g, box, deg) >= 0:
+            continue
+        check(depth < max_depth, "four-factor: bisection depth exceeded")
+        w = [hi - lo for lo, hi in box]
+        i = w.index(max(w))
+        lo, hi = box[i]
+        mid = (lo + hi) / 2
+        for half in ((lo, mid), (mid, hi)):
+            nb = list(box)
+            nb[i] = half
+            stack.append((tuple(nb), depth + 1))
+    return boxes
+
+
+def certify_lower_bound():
+    # Step 1: 3-tier terminal barriers
+    T0 = F(119, 100)
+    T_MID = F(130, 100)
+    T_INT = F(136, 100)
+    Q = F(33, 25)
+    H_PERP = F(33, 20)
+    D0 = terminal(14, T0, F(1000, 2883), F(200, 561), "H1")
+    histories.cache_clear()
+    gc.collect()
+    D_MID = terminal(12, T_MID, F(497, 1455), F(497, 1455), "mid(eps=0.03)")
+    D_INT = terminal(12, T_INT, F(499, 1485), F(499, 1485), "int(eps=0.01)")
+    histories.cache_clear()
+    gc.collect()
+
+    # Verify E_UP > e via Taylor series through degree 12 + geometric tail:
+    check(series_lo(1, 12) + F(14, 13 * factorial(13)) < E_UP, "E_UP")
+    check(E_UP < 3, "E_UP < 3")
+
+    # Verify depth d1 = 24 gives C^tau >= -1/100 at all 4 faces:
+    D1 = 24
+    EPS = F(1, 100)
+    check(16 * F(9, 25) * D0**2 * T0 ** (6 - 2 * D1) < EPS, "d1=24 eps=0.01")
+    check(1 + F(4, 5) * EPS / (1 - EPS) == F(499, 495), "rho_int exact")
+    check(F(2, 15) / (1 - EPS / 5) < F(67, 500), "alpha exact")
+    check(F(1, 3) / (1 - EPS / 5) < F(67, 200), "beta exact")
+
+    # Verify asymmetric & two-close-face depth conditions for mid (eps=0.03) and int (eps=0.01) on wide bridges (r_min = 52):
+    R_MIN = 56  # NEW R_MIN (was 52): every bridge that uses W0 has half-width >= R_MIN (checked for r1, r2; large rectangles and the
+    # torus use r >= r1); the depth errors below decrease with the depth, so a larger R_MIN is valid for them
+    EPS_MID = F(3, 100)
+    check(1 + F(4, 5) * EPS_MID / (1 - EPS_MID) == F(497, 485), "rho_mid exact")
+    # 1 close face at d=15, 3 far faces at d=25 => eps_mid:
+    check(F(9, 25) * D0**2 * (T0 ** (3 - 15) + 3 * T0 ** (3 - 25)) ** 2 < EPS_MID, "mid 1-face")
+    # 2 close faces at d=18, 2 far faces at d=25 => eps_mid:
+    check(F(9, 25) * D0**2 * (2 * T0 ** (3 - 18) + 2 * T0 ** (3 - 25)) ** 2 < EPS_MID, "mid 2-face")
+    # 1 close face at d=18, 3 far faces at d=28 => eps_int:
+    check(F(9, 25) * D0**2 * (T0 ** (3 - 18) + 3 * T0 ** (3 - 28)) ** 2 < EPS, "int 1-face")
+    # 2 close faces at d=21, 2 far faces at d=28 => eps_int:
+    check(F(9, 25) * D0**2 * (2 * T0 ** (3 - 21) + 2 * T0 ** (3 - 28)) ** 2 < EPS, "int 2-face")
+
+    # Step 2: Marked return contraction K and response bound (1) constant M
+    K = return_mass(R=13, q=Q, m=8, h=H_PERP, cs=F(495, 499), alpha=F(67, 500), beta=F(67, 200))
+    check(T0 < Q < T_INT * T0 and K < 1, "q, K range")
+    # Exact S_2(F_0) second-trail boundary error:
+    # - Pinned law: first trail stops at b1=D1 (Tier INT, no defect), second trail stops at S_2(F_0) (Tier H1).
+    # - Free law: no pins, so Tier INT holds on both trails stopped at b1=D1 and S_2(F_0).
+    p_pin_bd = F(9, 25) * D_INT * D0 * (T0**2 + 3 * T0 ** (-22))
+    p_free_bd = F(9, 25) * D_INT * D_INT * (T_INT**2 + 3 * T_INT ** (-22))
+    M_val = None
+    for dsw in range(D1 + 1, D1 + 25):
+        bd = p_pin_bd * (Q / (T_INT * T0)) ** (dsw - D1) + p_free_bd * (Q / (T_INT * T_INT)) ** (dsw - D1)
+        m_req = max(F(2), F(37, 100) * Q ** (dsw - 1 - D1), bd / (1 - K))
+        m_cand = F(ceil(m_req * 100), 100)
+        if M_val is None or m_cand < M_val:
+            M_val = m_cand
+            best_dsw = dsw
+    check(F(37, 100) * Q ** (best_dsw - 1 - D1) <= M_val, "M shallow")
+    bd_best = p_pin_bd * (Q / (T_INT * T0)) ** (best_dsw - D1) + p_free_bd * (Q / (T_INT * T_INT)) ** (best_dsw - D1)
+    check(bd_best <= M_val * (1 - K), "M deep")
+    print(f"response bound (1): d_switch={best_dsw}, M={M_val} ({float(M_val):.2f})", flush=True)
+
+    # Step 3: Local patches (14-site P1 & P2, 8-site Row 3/5/6, 5-site Row 2, 8-site 4-nbr ring)
+    # NEW PATCH: the bounds lo_f, hi_f are tighter than in #329941 (proposed from float generalized eigenvalues, outside this script);
+    # each is decided only by the unchanged exact positive-definiteness tests below.
+    p = F(3, 5)
+    check(mean_bound(1, p, 0) == F(4, 9), "s=4/9")
+    check(mean_bound(p, F(1, 2), 0) == F(1, 3) and mean_bound(1, F(1, 3), 0) == F(2, 5), "s=2/5")
+    check(mean_bound(1, p, F(2, 5)) == F(134, 265), "row1 mean bound")
+    lo_p1, hi_p1, osc_p1 = certify_14site("P1_wide", F(2, 5), p, p, F(38, 37), F(235, 198))
+    lo_p2, hi_p2, osc_p2 = certify_14site("P2_w5",   F(2, 5), p, F(1), F(85, 83), F(213, 179))
+    lo_r3, hi_r3, osc_r3 = certify_8site("Row3", F(2, 5), F(1), F(1), F(161, 162), F(239, 197))
+    lo_r5, hi_r5, osc_r5 = certify_8site("Row5", F(1, 2), p, F(1), F(254, 257), F(359, 294))
+    lo_r6, hi_r6, osc_r6 = certify_8site("Row6", F(4, 9), F(1), p, F(273, 274), F(17, 14))
+    lo_r2, hi_r2, osc_r2 = certify_5site_row2(F(44, 47), F(113, 91))
+    lo_4n, hi_4n, osc_4n = certify_4nbr_ring(F(196, 205), F(402, 271))
+    site_tensor_ud.cache_clear()
+    block_indices.cache_clear()
+    gc.collect()
+
+    # Row 1 / Row H analytic bound (p' = 134/265):
+    p1 = F(134, 265)
+    osc_r1 = certify_log_ratio(1 + (2 * p1 + p1 * p1) / 3, 1 - (1 + 2 * p1 * p1) / 6)
+    # 4-point oscillation at deep y0 using lo_4n:
+    osc_4pt = certify_log_ratio(lo_4n + 2 * (p**4 / 5), lo_4n)
+    # Uniform short-height bounds (H <= 6) and Pass 3 / short-row fallbacks:
+    check(E_UP**4 < 5 * series_lo(F(24, 10)), "4-unit-nbr 2.4")
+    check((1 + (p * p + 2 * p) / 3) / (1 - (1 + 2 * p * p) / 6) < series_lo(F(8, 10)), "pin-3nbr 0.8")
+    check((1 + p * p) / (1 - p * p / 2) < series_lo(F(51, 100)), "int-3nbr 0.51")
+
+    # Response prefactors B (3-nbr) and B4 (4-nbr at y0):
+    A_min = min(lo_p1, lo_p2, lo_r3, lo_r5, lo_r6)
+    check(A_min >= F(988, 1000), "A_min")
+    B = ceil(F(2, 3) * (1 + 2 * H_PERP) * M_val * Q ** (D1 - 2) / A_min)
+    B4 = ceil(F(2, 3) * (2 + 4 * H_PERP) * M_val * Q ** (D1 - 2) / lo_4n)
+    check(B4 <= 3 * B, "B4 <= 3B so longitudinal budget <= 2*B*H*q^(1-r)")
+    print(f"B = {B}, B4 = {B4} (osc_r1={osc_r1}, osc_4pt={osc_4pt})", flush=True)
+
+    # Step 4: Ray-blocked walk upper bounds & intact short-trail lower bounds (all 3 tiers)
+    c_h1_o, c_h1_p, _ = ray_upper(F(1000, 2883), F(200, 561), 0, m=8, r_box=10, label="H1-plane")
+    _, _, a_hi_h1 = ray_upper(F(1000, 2883), F(200, 561), 11, m=8, r_box=10, label="H1-ray")
+    c_mid_o, c_mid_p, _ = ray_upper(F(497, 1455), F(497, 1455), 0, m=8, r_box=10, label="mid-plane")
+    _, _, a_hi_mid = ray_upper(F(497, 1455), F(497, 1455), 11, m=8, r_box=10, label="mid-ray")
+    c_int_o, c_int_p, _ = ray_upper(F(499, 1485), F(499, 1485), 0, m=8, r_box=10, label="int-plane")
+    _, _, a_hi_int = ray_upper(F(499, 1485), F(499, 1485), 11, m=8, r_box=10, label="int-ray")
+
+    def make_alo(L, co_u, cp_u):
+        # Monotonicity check: B/A is decreasing in C_fg, C_fo, C_go when A < 5/3 (and A > 0).
+        check(1 + (co_u + 2 * cp_u) / 3 < F(5, 3), "make_alo A < 5/3")
+        ws = (1 + co_u / 5) / (3 * (1 + (co_u + 2 * cp_u) / 3))
+        wt = (1 + cp_u / 5) / (3 * (1 + (co_u + 2 * cp_u) / 3))
+        return bridge_lower_trails_exact(L, ws, wt, r_box=8)
+
+    # Precomputed exact rational A_lo values for fixed conservative error caps:
+    a_lo_h1_6 = make_alo(6, c_h1_o + F(6, 100), c_h1_p + F(6, 100))
+    a_lo_h1_6b = make_alo(6, c_h1_o + F(15, 1000), c_h1_p + F(15, 1000))
+    a_lo_mid_6 = make_alo(6, c_mid_o + F(3, 100), c_mid_p + F(3, 100))
+    a_lo_mid_10 = make_alo(10, c_mid_o + F(3, 100), c_mid_p + F(3, 100))
+    a_lo_int_6 = make_alo(6, c_mid_o + F(15, 1000), c_mid_p + F(15, 1000))
+    a_lo_int_10 = make_alo(10, c_int_o + F(15, 1000), c_int_p + F(15, 1000))
+    a_lo_int_14 = make_alo(14, c_int_o + F(15, 1000), c_int_p + F(15, 1000))
+    print(f"exact bridge A_lo: h1_6={float(a_lo_h1_6):.5f}, mid_10={float(a_lo_mid_10):.5f}, int_14={float(a_lo_int_14):.5f}", flush=True)
+
+    def s2_err(D_tier, T_tier, bs, ds):
+        """Exact S_2(F_0) two-end stopping boundary error: first trail at bs (Tier D_tier/T_tier,
+        no defect), second trail at S_2(F_0) = {d_{F_0}<=b_{F_0}+2 or d_F<=2 for F!=F_0} (Tier H1)."""
+        tot = F(0)
+        for i in range(4):
+            s_sec = T0 ** (bs[i] + 2 - ds[i])
+            for j in range(4):
+                if j != i:
+                    s_sec += T0 ** (2 - ds[j])
+            tot += (T_tier ** (bs[i] - ds[i])) * s_sec
+        return F(9, 25) * D_tier * D0 * tot
+
+    def ray_row_cost_strict(db, dt):
+        """Exact rational ray-blocked row cost checking BOTH outer boundary error (via S_2(F_0))
+        AND exact step-vertex upper-bound error at depth - L//2."""
+        best = osc_p1
+        dm = min(db, dt)
+        dmax = max(db, dt)
+        # Tier 1 (H1, b=2 on all faces):
+        if dm >= 8:
+            eb = F(9, 25) * D0**2 * (T0 ** (3 - db) + T0 ** (3 - dt) + 2 * T0 ** (3 - R_MIN)) ** 2
+            es = F(9, 25) * D0**2 * (T0 ** (3 - (db - 3)) + T0 ** (3 - (dt - 3)) + 2 * T0 ** (3 - (R_MIN - 3))) ** 2
+            if es <= F(15, 1000) and a_lo_h1_6b - eb > F(1, 2):
+                best = min(best, certify_log_ratio(a_hi_h1 + eb, a_lo_h1_6b - eb))
+            elif es <= F(6, 100) and a_lo_h1_6 - eb > F(1, 2):
+                best = min(best, certify_log_ratio(a_hi_h1 + eb, a_lo_h1_6 - eb))
+        # Tier 2 (mid, eps=0.03), asymmetric (b_close=14, b_far=24) when dm >= 18, dmax >= 28:
+        if dm >= 18 and dmax >= 28:
+            em = s2_err(D_MID, T_MID, (14, 24, 24, 24), (dm, dmax, R_MIN, R_MIN))
+            if a_lo_h1_6 - em > F(1, 2):
+                best = min(best, certify_log_ratio(a_hi_mid + em, a_lo_h1_6 - em))
+            if dm >= 25 and dmax >= 31:
+                es_m = s2_err(D_MID, T_MID, (14, 24, 24, 24), (dm - 3, dmax - 3, R_MIN - 3, R_MIN - 3))
+                if es_m <= F(3, 100) and a_lo_mid_6 - em > F(1, 2):
+                    best = min(best, certify_log_ratio(a_hi_mid + em, a_lo_mid_6 - em))
+            if dm >= 27 and dmax >= 33:
+                es_m10 = s2_err(D_MID, T_MID, (14, 24, 24, 24), (dm - 5, dmax - 5, R_MIN - 5, R_MIN - 5))
+                if es_m10 <= F(3, 100) and a_lo_mid_10 - em > F(1, 2):
+                    best = min(best, certify_log_ratio(a_hi_mid + em, a_lo_mid_10 - em))
+        # Tier 2 (mid), symmetric (b_v=17, b_h=24) when dm >= 21:
+        if dm >= 21:
+            em = s2_err(D_MID, T_MID, (17, 17, 24, 24), (db, dt, R_MIN, R_MIN))
+            if a_lo_h1_6 - em > F(1, 2):
+                best = min(best, certify_log_ratio(a_hi_mid + em, a_lo_h1_6 - em))
+            if dm >= 28:
+                es_m = s2_err(D_MID, T_MID, (17, 17, 24, 24), (db - 5, dt - 5, R_MIN - 5, R_MIN - 5))
+                if es_m <= F(3, 100) and a_lo_mid_10 - em > F(1, 2):
+                    best = min(best, certify_log_ratio(a_hi_mid + em, a_lo_mid_10 - em))
+        # Tier 3 (int, eps=0.01), asymmetric (b_close=17, b_far=27) when dm >= 21, dmax >= 31:
+        if dm >= 21 and dmax >= 31:
+            ei = s2_err(D_INT, T_INT, (17, 27, 27, 27), (dm, dmax, R_MIN, R_MIN))
+            if a_lo_h1_6b - ei > F(1, 2):
+                best = min(best, certify_log_ratio(a_hi_int + ei, a_lo_h1_6b - ei))
+            if dm >= 26 and dmax >= 31:
+                es_m = s2_err(D_MID, T_MID, (14, 24, 24, 24), (dm - 3, dmax - 3, R_MIN - 3, R_MIN - 3))
+                if es_m <= F(15, 1000) and a_lo_int_6 - ei > F(1, 2):
+                    best = min(best, certify_log_ratio(a_hi_int + ei, a_lo_int_6 - ei))
+            if dm >= 29 and dmax >= 36:
+                es_i10 = s2_err(D_INT, T_INT, (17, 27, 27, 27), (dm - 5, dmax - 5, R_MIN - 5, R_MIN - 5))
+                if es_i10 <= F(15, 1000) and a_lo_int_10 - ei > F(1, 2):
+                    best = min(best, certify_log_ratio(a_hi_int + ei, a_lo_int_10 - ei))
+            if dm >= 31 and dmax >= 38:
+                es_i14 = s2_err(D_INT, T_INT, (17, 27, 27, 27), (dm - 7, dmax - 7, R_MIN - 7, R_MIN - 7))
+                if es_i14 <= F(15, 1000) and a_lo_int_14 - ei > F(1, 2):
+                    best = min(best, certify_log_ratio(a_hi_int + ei, a_lo_int_14 - ei))
+        # Tier 3 (int), symmetric (b_v=20, b_h=27) when dm >= 24:
+        if dm >= 24:
+            ei = s2_err(D_INT, T_INT, (20, 20, 27, 27), (db, dt, R_MIN, R_MIN))
+            if a_lo_h1_6b - ei > F(1, 2):
+                best = min(best, certify_log_ratio(a_hi_int + ei, a_lo_h1_6b - ei))
+            if dm >= 32:
+                es_i10 = s2_err(D_INT, T_INT, (20, 20, 27, 27), (db - 5, dt - 5, R_MIN - 5, R_MIN - 5))
+                if es_i10 <= F(15, 1000) and a_lo_int_10 - ei > F(1, 2):
+                    best = min(best, certify_log_ratio(a_hi_int + ei, a_lo_int_10 - ei))
+            if dm >= 34:
+                es_i14 = s2_err(D_INT, T_INT, (20, 20, 27, 27), (db - 7, dt - 7, R_MIN - 7, R_MIN - 7))
+                if es_i14 <= F(15, 1000) and a_lo_int_14 - ei > F(1, 2):
+                    best = min(best, certify_log_ratio(a_hi_int + ei, a_lo_int_14 - ei))
+        return best
+
+    # Step 5: Compute uniform W0 across ALL heights H >= 1 for wide bridges (r >= R_MIN)!
+    ends6 = 2 * (osc_r3 + osc_r2 + osc_r1)
+    H_CUT = 112
+    Y0 = H_CUT // 2  # = 56
+    # H >= H_CUT (middle-out starting at y0 = 56):
+    s_bot = sum(min(osc_r3 if y == 4 else ray_row_cost_strict(y - 1, H_CUT + 1 - y), B * Q ** (-(y - 3))) for y in range(4, Y0))
+    opp_bot = sum(B * Q ** (-(H_CUT - 1 - y)) for y in range(4, Y0))
+    # Top half y = Y0+11 .. H-3, indexed by k = H - 2 - y >= 1 (dt = k + 3, H - 1 - y = k + 1):
+    K_TAIL = 60
+    s_top = sum(min(ray_row_cost_strict(Y0 + 10, k + 3), B * Q ** (-(k + 1))) for k in range(1, K_TAIL))
+    s_top += B * Q ** (-(K_TAIL + 1)) / (1 - 1 / Q)
+    opp_top = B * Q ** (-(Y0 + 11 - 3)) / (1 - 1 / Q)
+    w_y0 = osc_4pt + B4 * (Q ** (-(Y0 - 3)) + Q ** (-(H_CUT - 1 - Y0)))
+    w_trans = sum(
+        min(osc_r5 if j == 1 else (osc_r6 if j == 2 else osc_p1), B * (Q ** (-(Y0 + j - 3)) + Q ** (-(H_CUT - 1 - Y0 - j))))
+        for j in range(1, 11)
+    )
+    W_large = ends6 + w_y0 + w_trans + s_bot + opp_bot + s_top + opp_top
+
+    # Check EVERY integer H in 1..H_CUT-1!
+    W_short = F(24 + 5 * 8, 10)  # H <= 6: 2.4 + 5*0.8 = 6.4
+    W_max_med = W_short
+    for H in range(7, H_CUT):
+        if H <= 8:
+            wh = osc_4n + 4 * F(51, 100) + 2 * osc_r1 + (osc_r5 if H == 8 else F(0))
+        else:
+            # Option A: sweep straight up from y=4
+            wh_a = ends6 + osc_4n
+            for y in range(5, H - 2):
+                rc = osc_r5 if y == 5 else (osc_r6 if y == 6 else (osc_p1 if y < 15 else ray_row_cost_strict(y - 1, H + 1 - y)))
+                wh_a += min(rc, B * (Q ** (-(y - 3)) + Q ** (-(H - 1 - y))))
+            wh = wh_a
+            # Option B (for H >= 64): middle-out starting at ym = H // 2!
+            if H >= 64:
+                ym = H // 2
+                wh_b = ends6 + osc_4pt + B4 * (Q ** (-(ym - 3)) + Q ** (-(H - 1 - ym)))
+                for y in range(4, ym):
+                    rc = osc_r3 if y == 4 else ray_row_cost_strict(y - 1, H + 1 - y)
+                    wh_b += min(rc, B * (Q ** (-(y - 3)) + Q ** (-(H - 1 - y))))
+                for y in range(ym + 1, H - 2):
+                    j = y - ym
+                    rc = osc_r5 if j == 1 else (osc_r6 if j == 2 else (osc_p1 if j < 11 else ray_row_cost_strict(y - 1, H + 1 - y)))
+                    wh_b += min(rc, B * (Q ** (-(y - 3)) + Q ** (-(H - 1 - y))))
+                wh = min(wh, wh_b)
+        if wh > W_max_med:
+            W_max_med = wh
+
+    W0 = max(W_large, W_max_med)
+    print(f"W_large={float(W_large):.4f}, W_max_med={float(W_max_med):.4f} => uniform W0={float(W0):.4f}", flush=True)
+
+    # NEW J (README section J): the longitudinal budgets of #300677 section 4 (there J1 = 1/2, J2 = 2) are free parameters: bridges of
+    # half-width r and height <= H with 2 B H q^(1-r) <= J have log cross ratio <= 2 (W0 + J). The conditions are checked below where
+    # r1, r2 and the width of the large-rectangle bridges are chosen.
+    # NEW EXPONENT ROUNDING: exponents are rounded up to 1/10^4 (was 1/100); every use is checked below as before.
+    J1, J2 = F(1, 25), F(27, 20)
+    C1 = F(ceil(2 * (W0 + J1) * 10**4), 10**4)
+    C2 = F(ceil(2 * (W0 + J2) * 10**4), 10**4)
+    check(2 * (W0 + J1) <= C1 and 2 * (W0 + J2) <= C2, "C1, C2 bounds")
+    N_EXP = 21
+    logq_lo = F(277, 1000)
+    check(E_UP**277 < Q**1000, "log Q > 277/1000")
+    # large rectangles (longest side l >= N): r = 1 + ceil(log(2 B l / J1) / log q), so 2 B l q^(1-r) <= J1 (#300677: log(4Bl), J1 = 1/2)
+    # L4B: an upper bound for log(2B/J1) in steps of 1/100 (a float proposes the start, the exact check decides);
+    # ALPHA_B: the least multiple of 1/100 that passes the check below.
+    L4B = F(ceil(100 * math.log(2 * float(B) / float(J1))), 100)
+    while not 2 * B / J1 < series_lo(L4B, 48):
+        L4B += F(1, 100)
+    check(2 * B / J1 < series_lo(L4B, 48), "log(2B/J1) < L4B")
+    ALPHA_B = F(ceil((6 + (2 * L4B + 2 * N_EXP) / logq_lo) / N_EXP * 100), 100)
+    check(6 + (2 * L4B + 2 * N_EXP) / logq_lo <= ALPHA_B * N_EXP, "b+1 <= ALPHA_B * log l")
+    check(C1 >= 20, "C1 >= 20")
+    # NEW C0 (tuned as in #344753, there 173/50; was 3): a float proposes the minimizer of rec_loss, c0 = delta - log(7 alpha (3N + 3)/12),
+    # rounded to 1/100; every condition on c0 is checked below as before.
+    C0_REC = F(round(100 * (float(N_EXP - C1 / 2) - math.log(7 * float(ALPHA_B) * (3 * N_EXP + 3) / 12))), 100)
+    check((C0_REC + 1) + N_EXP < (C0_REC + 1) * N_EXP, "t_*/l decreasing for x >= 0")
+    delta_exp = N_EXP - C1 / 2
+    check(delta_exp > 0, "delta_exp > 0")
+    exp_delta_lo = series_lo(delta_exp, 48)
+    check(F(1, 2) * ALPHA_B * (C0_REC + 1) * N_EXP / exp_delta_lo < F(1, 6), "t_*/l < 1/6")
+    check(F(3, 2) < series_lo(F(1, 2)), "log(3/2) < 1/2")
+    check(series_lo(C0_REC, 28) > 2, "e^(-c0) < 1/2")
+    a0 = (C0_REC + 1) * N_EXP
+    a1 = F(1, 2) * (C0_REC + 1 + N_EXP)
+    a2 = F(1, 4)
+    rec_loss = 7 * ALPHA_B * (3 * a0 + 6 * a1 + 30 * a2) / exp_delta_lo + 12 / series_lo(C0_REC, 28)
+    R_LOSS = F(ceil(rec_loss * 10**4), 10**4)
+    check(rec_loss <= R_LOSS, "rec_loss bound")
+
+    L0_EXP = 23
+    K_COEF = ceil((C1 + 3) / 2) + 1
+    check(series_lo(3) > 4, "e^-3 < 1/4")
+    check(2 * K_COEF * ALPHA_B * L0_EXP / series_lo(L0_EXP - C1 / 2, 48) < F(3, 4), "torus gaps < 3/4")
+
+    N_UP = E_UP**N_EXP
+    r1 = R_MIN
+    while not (2 * B * N_UP <= J1 * Q ** (r1 - 1)):  # NEW J
+        r1 += 1
+    b1 = 2 * r1 + 1
+    h1 = b1  # NEW STRIDE (was b1 // 3): #300677 allows any integer stride 1 <= h <= b
+    check(1 <= h1 <= b1, "stride 1")
+    P_SIDE = b1 + h1
+    r2 = R_MIN
+    while not (2 * B * P_SIDE <= J2 * Q ** (r2 - 1)):  # NEW J
+        r2 += 1
+    b2 = 2 * r2 + 1
+    h2 = 6  # NEW STRIDE (was 4)
+    check(1 <= h2 <= b2, "stride 2")
+    Q_SIDE = b2 + h2
+    check(r1 >= R_MIN and r2 >= R_MIN, "r1, r2 >= R_MIN")
+    # NEW R_MIN: a large-rectangle bridge (longest side l >= N) has r = 1 + ceil(log(2 B l / J1)/log q), so q^(r-1) >= 2 B l / J1
+    # >= 2 B N / J1 >= q^(R_MIN-1) by the check below, i.e. r >= R_MIN; the torus uses r1, r2. Hence every bridge has half-width >= R_MIN.
+    check(2 * B * N_EXP >= J1 * Q ** (R_MIN - 1), "large-rectangle widths >= R_MIN")
+
+    W_p3_max = max(W_short, osc_4n + 4 * F(51, 100) + 2 * osc_r1 + osc_r5, ends6 + osc_4n + osc_r5 + osc_r6 + osc_p2 * max(0, Q_SIDE - 9))
+    C3 = F(ceil(2 * W_p3_max * 10**4), 10**4)
+    check(2 * W_p3_max <= C3, "C3 bound")
+
+    u5 = F(431, 200)
+    check(3 * (u5 - 1) ** 2 > 4, "u5 > 1 + 2/sqrt(3)")
+    c_end_w1 = certify_log_ratio(u5 * u5, F(1))
+    c_mid1 = 2 * certify_log_ratio(1 + (1 + 2 * p) / 3, 1 - (2 + p * p) / 6)
+    p_w1 = mean_bound(1, 1, p)
+    check(p_w1 == F(37, 65), "m(1,1,3/5) = 37/65")
+    c_mid2 = 2 * certify_log_ratio(1 + (1 + 2 * p_w1) / 3, 1 - (2 + p_w1 * p_w1) / 6)
+    c_bond6 = 2 * certify_log_ratio(1 + p_w1 * p_w1, 1 - p_w1 * p_w1)
+    c_bond2 = 2 * certify_log_ratio(1 + p * p, 1 - p * p)
+    C4 = F(ceil((2 * c_end_w1 + 2 * c_mid1 + 2 * c_mid2 + c_bond6) * 10**4), 10**4)
+    check(2 * c_end_w1 + 2 * c_mid1 + 2 * c_mid2 + c_bond6 <= C4 and 2 * F(24, 10) <= C4, "C4 bounds")
+    # NEW C5 (README section C). H = 1 (one deleted site, <= 4 fixed factors): the insertion integral lies in [1/3, 16/5]
+    # (lower end: Lemma C, four_factor_min; upper end: Hoelder, #300677), so its log oscillation is <= log(48/5) <= L_H1 and the log
+    # cross ratio is <= 2 L_H1. H = 2: 2 c_end_w1 + c_bond2 as in #329941.
+    FOUR_MIN = F(1, 3)
+    n_boxes = four_factor_min(FOUR_MIN)
+    L_H1 = certify_log_ratio(F(16, 5), FOUR_MIN)
+    C5 = F(ceil(max(2 * c_end_w1 + c_bond2, 2 * L_H1) * 10**4), 10**4)
+    check(2 * L_H1 <= C5 and 2 * c_end_w1 + c_bond2 <= C5, "C5 covers H=1 and H=2")
+    print(f"four-factor minimum >= {FOUR_MIN} ({n_boxes} Bernstein boxes), L_H1 = {L_H1}, C5 = {C5}", flush=True)
+
+    # NEW BASE (README sections L and B). A pinned rectangle with both sides <= 2 is bipartite; each colour has at most 2 sites, which
+    # are independent given the other colour. A site law is prop. to prod_{i<=k} (1 + n.v_i), k <= 4, |v_i| <= 1, i.e. the Husimi
+    # function of a spin-k/2 density matrix; Lieb-Solovej Thm 2.1 gives mass <= M(s) = 1 - (1-s)^5 for every test of area s (L2).
+    # Hence every pair of such laws is a garbling of the extremal pair P* = 5 t^4 dt, Q* = 5 (1-t)^4 dt on [0, 1] (interval tests,
+    # README B), also for products of two sites. So any two conditional laws of a colour are within TV 1 - OVL, OVL the overlap of the
+    # extremal pair (one site) or of its square (two sites); maximal correlation <= 1 - OVL; two-colour update: R <= 1/OVL.
+    K_MAX = 4
+
+    def _int01(coeffs):  # exact int_0^1 sum_j c_j t^j dt
+        return sum(F(c, 1) / (j + 1) for j, c in enumerate(coeffs))
+
+    # one site: int_0^1 min(5 t^4, 5 (1-t)^4) dt = 2 int_0^{1/2} 5 t^4 dt
+    OVL1 = 2 * (K_MAX + 1) * F(1, 2) ** (K_MAX + 1) / (K_MAX + 1)
+    # two sites: 25 min(t u, (1-t)(1-u))^4, and t u <= (1-t)(1-u) iff t + u <= 1; by symmetry the overlap is
+    # 2 * 25 * int_0^1 t^4 [int_0^{1-t} u^4 du] dt = 2 * 25 * int_0^1 t^4 (1-t)^5 / 5 dt (expanded exactly below)
+    poly = [0] * (2 * K_MAX + 2)
+    for j in range(K_MAX + 2):
+        poly[K_MAX + j] = comb(K_MAX + 1, j) * (-1) ** j
+    OVL2 = 2 * (K_MAX + 1) ** 2 * _int01(poly) / (K_MAX + 1)
+    check(OVL1 == F(1, 2**K_MAX) and OVL2 == 2 * (K_MAX + 1) ** 2 * F(factorial(K_MAX) ** 2, factorial(2 * K_MAX + 2)), "base: overlaps")
+    R_BASE = max(F(1), 1 / OVL1, 1 / OVL2)  # 1 x 1: 1; one site per colour (1 x 2): 1/OVL1 = 16; two sites (2 x 2): 1/OVL2
+    check(R_BASE == 126, "base: R_BASE = 126")
+
+    scale = (
+        2 / S_STAR  # NEW STAR (was 560/13 = 2/(13/280))
+        * 16
+        * (F(2, h1) * ceil(F(b1 + h1, h1)))
+        * (F(2, h2) * ceil(F(b2 + h2, h2)))
+        * (12 * P_SIDE)
+        * (4 * Q_SIDE)
+        * 24
+        * R_BASE
+    )
+    power = 2 * N_EXP + R_LOSS + C1 + C2 + C3 + C4 + C5
+    p_int = floor(power)
+    p_frac = power - p_int
+    inv_gap_hi = scale * (E_UP**p_int) * series_hi(p_frac, 20)
+    # NEW ROUNDING: three significant digits, rounded down: lo = mant * 10^-exp10 with 100 <= mant <= 999, mant * inv_gap_hi <= 10^exp10.
+    exp10 = ceil(math.log10(float(inv_gap_hi))) + 2  # float only proposes; the exact loops below decide
+    while 10**exp10 < 100 * inv_gap_hi:
+        exp10 += 1
+    while 10 ** (exp10 - 1) >= 100 * inv_gap_hi:
+        exp10 -= 1
+    mant = floor(F(10**exp10) / inv_gap_hi)
+    check(100 <= mant <= 999, "three digits")
+    lo_exact = F(mant, 10**exp10)
+    check(lo_exact * inv_gap_hi <= 1, "final lower bound check")
+    print(f"LOWER DATA: power={power} scale={scale} R_BASE={R_BASE} inv_gap_hi~{float(inv_gap_hi):.6e}", flush=True)
+    print(f"LOWER CONSTANTS: N_EXP={N_EXP} R_LOSS={R_LOSS} C1={C1} C2={C2} C3={C3} C4={C4} C5={C5} C0={C0_REC} ALPHA_B={ALPHA_B} "
+          f"J1={J1} J2={J2} L4B={L4B} S_STAR={S_STAR} h1={h1} b1={b1} h2={h2} b2={b2} P={P_SIDE} Q={Q_SIDE} W0={W0} W_p3_max={W_p3_max}", flush=True)
+    histories.cache_clear()
+    boxes.cache_clear()
+    gc.collect()
+    print(
+        f"LOWER BOUND CERTIFIED: C1={float(C1):.2f}, C2={float(C2):.2f}, N=e^{N_EXP} (R_LOSS={float(R_LOSS):.2f}), "
+        f"P={P_SIDE}, Q={Q_SIDE}, C3={float(C3):.4f}, C4={float(C4):.4f}, C5={float(C5):.4f}, "
+        f"power={float(power):.4f} => gamma >= {mant}e-{exp10}",
+        flush=True,
+    )
+    return lo_exact, f"{mant}e-{exp10}"
+
+
+# =============================================================================
+# UPPER END: trial vectors (1 - t H) Phi^a - sum_p D_p^a, Phi^a = sum_x (-1)^x S^a_x Omega, D_p local on the 2 x 2 plaquettes p of a checkerboard
+# (see README, "Upper end"; all decisions in exact integer / rational arithmetic)
+# =============================================================================
+import itertools
+import math
+import time
+from fractions import Fraction as F
+from functools import lru_cache
+
+import numpy as np
+
+
+def ucheck(cond, msg=""):
+    if not cond:
+        raise RuntimeError("Upper-end check failed: " + msg)
+
+
+UD = ((1, 0), (0, 1), (-1, 0), (0, -1))
+GRID = 1 << 26
+I63 = (1 << 63) - 1
+
+
+def ceil_grid(q):
+    return math.ceil(F(q) * GRID)
+
+
+# ---------- 1. exact spin-2 cluster algebra (count basis, metric 12/C(4,k)) ----------
+BIN4 = [1, 4, 6, 4, 1]
+SITE = np.zeros((5, 2, 2, 2, 2), dtype=np.int64)
+for _t in itertools.product((0, 1), repeat=4):
+    SITE[(sum(_t),) + _t] = 1
+EPS = np.array([[0, 1], [-1, 0]], dtype=np.int64)
+MET = np.array([12, 3, 2, 3, 12], dtype=np.int64)
+OPZ = np.diag(np.array([2, 1, 0, -1, -2], dtype=np.int64))
+OPP = np.zeros((5, 5), dtype=np.int64)
+OPM = np.zeros((5, 5), dtype=np.int64)
+for _k in range(4):
+    OPP[_k, _k + 1] = _k + 1
+    OPM[_k + 1, _k] = 4 - _k
+P70 = np.zeros((25, 25), dtype=np.int64)  # 70 * projection onto total spin 4
+for _a, _b, _c in itertools.product(range(5), repeat=3):
+    _d = _a + _b - _c
+    if 0 <= _d < 5:
+        ucheck(70 * BIN4[_a] * BIN4[_b] % math.comb(8, _a + _b) == 0, "P70")
+        P70[5 * _a + _b, 5 * _c + _d] = 70 * BIN4[_a] * BIN4[_b] // math.comb(8, _a + _b)
+_m2 = np.kron(MET, MET)
+ucheck((P70 @ P70 == 70 * P70).all() and np.trace(P70) == 9 * 70, "P70 projection")
+ucheck(((_m2[:, None] * P70) == (_m2[:, None] * P70).T).all(), "P70 symmetric")
+# P4 commutes with the total spin (all three generators): it is the projection on a spin-4 multiplet.
+for _o in (OPZ, OPP, OPM):
+    _tot = np.kron(_o, np.eye(5, dtype=np.int64)) + np.kron(np.eye(5, dtype=np.int64), _o)
+    ucheck((P70 @ _tot == _tot @ P70).all(), "P70 invariance")
+
+
+def parity(p):
+    return 1 if (p[0] + p[1]) % 2 == 0 else -1
+
+
+def amax(a):
+    return max(int(a.max()), -int(a.min()))
+
+
+def ap1(op, v, i):
+    return np.moveaxis(np.tensordot(op, v, axes=(1, i)), 0, i)
+
+
+def ap2(op, v, i, j):
+    ucheck(amax(op) * amax(v) * 25 < I63, "ap2 range")
+    t = np.moveaxis(v, (i, j), (0, 1))
+    sh = t.shape
+    return np.moveaxis((op @ t.reshape(25, -1)).reshape(sh), (0, 1), (i, j))
+
+
+B53 = 1 << 53
+
+
+def exact_dot(a, b):
+    """a @ b for int64 matrices through BLAS. Every partial sum is an integer below 2^53, so float64 is exact; a is split if needed."""
+    ma, mb, n = max(amax(a), 1), max(amax(b), 1), a.shape[1]
+    ucheck(ma * mb * n < I63, "exact_dot range")
+    fb = b.astype(np.float64)
+    if ma * mb * n < B53:
+        return (a.astype(np.float64) @ fb).astype(np.int64)
+    k = (B53 // (mb * n)).bit_length() - 2
+    ucheck(k >= 8, "exact_dot split")
+    base = 1 << k
+    lo = ((a + base // 2) % base) - base // 2  # |lo| <= base/2
+    return exact_dot((a - lo) // base, b) * base + (lo.astype(np.float64) @ fb).astype(np.int64)
+
+
+class Cluster:
+    def __init__(s, sites):
+        s.sites = list(sites)
+        s.k = len(s.sites)
+        s.ix = {p: i for i, p in enumerate(s.sites)}
+        letters = iter("abcdefghijklmnopqrstuvwxyz")
+        leg = {(i, d): next(letters) for i in range(s.k) for d in range(4)}
+        inner, s.ext, extl = [], [], ""
+        for i, p in enumerate(s.sites):
+            for d, (dx, dy) in enumerate(UD):
+                q = (p[0] + dx, p[1] + dy)
+                if q in s.ix:
+                    if d < 2:
+                        inner.append(leg[i, d] + leg[s.ix[q], d + 2])
+                else:
+                    s.ext.append((p, q))
+                    extl += leg[i, d]
+        sub = ["ABCDE"[i] + "".join(leg[i, d] for d in range(4)) for i in range(s.k)] + inner
+        s.psi = np.einsum(",".join(sub) + "->" + "ABCDE"[: s.k] + extl, *([SITE] * s.k + [EPS] * len(inner)), optimize="greedy").reshape((5,) * s.k + (-1,))
+        s.n = len(s.ext)
+        met = MET
+        for _ in range(s.k - 1):
+            met = np.multiply.outer(met, MET)
+        s.met = met.reshape(-1, 1)
+
+    def chi(s, e, op):  # 70 P_e [(-1)^x S_x + (-1)^y S_y] psi
+        i, j = s.ix[e[0]], s.ix[e[1]]
+        return ap2(P70, parity(e[0]) * ap1(op, s.psi, i) + parity(e[1]) * ap1(op, s.psi, j), i, j)
+
+    def gram(s, a, b):
+        a, b = a.reshape(5**s.k, -1), b.reshape(5**s.k, -1)
+        ucheck(amax(a) * amax(b) * int(s.met.max()) * 5**s.k < I63, "gram range")
+        return exact_dot(a.T, s.met * b)
+
+    def term(s, e, f, mid):
+        """(G, den): G/den = 2 Re sum_a <chi_e^a| P_mid |chi_f^a> as a form on the outer legs, divided by 2; metric scale kept."""
+        g = 0
+        for op, w in ((OPZ, 2), (OPP, 1), (OPM, 1)):
+            a, b = s.chi(e, op), s.chi(f, op)
+            if mid is not None:
+                b = ap2(P70, b, s.ix[mid[0]], s.ix[mid[1]])
+            h = w * s.gram(a, b)
+            g = g + h
+            ucheck(amax(h) < I63 // 8, "term range")
+        return g + g.T, 4 * 70 ** (2 if mid is None else 3)
+
+    def classical(s, g):
+        """2^n x 2^n form -> tensor in (1, eta) of the outer coherent directions (ferromagnetic sign convention)."""
+        n = s.n
+        t = g.reshape((2,) * (2 * n)).transpose([x for l in range(n) for x in (l, n + l)]).reshape((4,) * n)
+        w = np.array([[1, 0, 0, 1], [0, 1, 1, 0], [0, 1, -1, 0], [1, 0, 0, -1]], dtype=np.int64)
+        for l in range(n):
+            ucheck(2 * amax(t) < I63, "pauli range")
+            t = np.moveaxis(np.tensordot(w, t, axes=(1, l)), 0, l)
+        ny = np.zeros((4,) * n, dtype=np.int8)
+        sg = np.ones((4,) * n, dtype=np.int8)
+        for l in range(n):
+            sh = [1] * n
+            sh[l] = 4
+            ny = ny + np.array([0, 0, 1, 0], dtype=np.int8).reshape(sh)
+            sg = sg * np.array([1] + [parity(s.ext[l][0])] * 3, dtype=np.int8).reshape(sh)
+        ucheck(not t[ny % 2 == 1].any(), "odd sigma^y")
+        return t * sg * np.where(ny % 4 == 2, -1, 1)
+
+
+# ---------- 2. classical O(3) tensors: site moments times 15 ----------
+def moment15(idx):
+    c = [idx.count(a) for a in (1, 2, 3)]
+    if any(q % 2 for q in c):
+        return 0
+    s = sum(c)
+    return {0: 15, 2: 5, 4: 3 if 4 in c else 1}[s]
+
+
+ST = np.zeros((4,) * 4, dtype=np.int64)
+SX = np.zeros((4,) * 4, dtype=np.int64)  # the same with one extra component n^x
+for _i in itertools.product(range(4), repeat=4):
+    ST[_i] = moment15(_i)
+    SX[_i] = moment15(_i + (1,))
+
+
+# lambda_1 = (3/5) dn + (2/5) delta_0 at a departed site: moments 1, 1/5 (times 15), at most three edges remain
+SL = np.zeros((4,) * 4, dtype=np.int64)
+for _i in itertools.product(range(4), repeat=4):
+    if sum(1 for q in _i if q) <= 2:
+        SL[_i] = {0: 15, 2: 3}.get(sum(1 for q in _i if q), 0) if moment15(_i) else 0
+
+
+def grow_order(have, todo):
+    have, todo, out = set(have), list(todo), []
+    while todo:
+        s = max(todo, key=lambda s: sum((s[0] + d[0], s[1] + d[1]) in have for d in UD))
+        out.append(s)
+        have.add(s)
+        todo.remove(s)
+    return out
+
+
+def exact_contract(t, ten, a, b):
+    """Exact contraction; the result is float64 if all partial sums are integers below 2^53 (then BLAS is exact), else int64."""
+    bound = amax(t) * int(np.abs(ten).sum(axis=tuple(b)).max())
+    ucheck(bound < I63, "contraction range")
+    kind = np.float64 if bound < B53 else np.int64  # integers held in float64 are below 2^53, so both conversions are exact
+    return np.tensordot(t.astype(kind, copy=False), ten.astype(kind), axes=(a, b))
+
+
+def grow(t, legs, sites, marked=()):
+    """contract the tensors of further sites; legs are (site, neighbour) pairs. Marked sites carry an extra factor n^x."""
+    for s in sites:
+        nb = [(s[0] + d[0], s[1] + d[1]) for d in UD]
+        a = [i for i, l in enumerate(legs) if l[1] == s]
+        b = [nb.index(legs[i][0]) for i in a]
+        t = exact_contract(t, SX if s in marked else ST, a, b)
+        legs = [l for i, l in enumerate(legs) if i not in a] + [(s, q) for i, q in enumerate(nb) if i not in b]
+    return t, legs
+
+
+@lru_cache(None)
+def matchings(n):
+    def rec(l):
+        if not l:
+            yield ()
+            return
+        yield from rec(l[1:])
+        for t in range(1, len(l)):
+            for r in rec(l[1:t] + l[t + 1 :]):
+                yield ((l[0], l[t]),) + r
+
+    return sorted(rec(tuple(range(n))), key=len)
+
+
+def d4():
+    return [lambda p, m=m: (m[0] * p[0] + m[1] * p[1], m[2] * p[0] + m[3] * p[1]) for m in ((1, 0, 0, 1), (0, -1, 1, 0), (-1, 0, 0, -1), (0, 1, -1, 0), (1, 0, 0, -1), (-1, 0, 0, 1), (0, 1, 1, 0), (0, -1, -1, 0))]
+
+
+class Region:
+    """Rectangle R with outer legs; linear functionals become integer vectors over symmetry orbits of partial matchings."""
+
+    def __init__(s, a, b):
+        s.sites = [(x, y) for x in range(a) for y in range(b)]
+        s.legs = [(p, (p[0] + d[0], p[1] + d[1])) for p in s.sites for d in UD if (p[0] + d[0], p[1] + d[1]) not in s.sites]
+        s.n = n = len(s.legs)
+        ucheck(len({q for _, q in s.legs}) == n, "outer sites distinct")
+        s.sym = []
+        for g in d4():
+            im = [g(p) for p in s.sites]
+            tx, ty = -min(p[0] for p in im), -min(p[1] for p in im)
+            if {(p[0] + tx, p[1] + ty) for p in im} == set(s.sites):
+                s.sym.append(lambda p, g=g, tx=tx, ty=ty: (g(p)[0] + tx, g(p)[1] + ty))
+        lid = {l: i for i, l in enumerate(s.legs)}
+        s.lperm = [[lid[(g(p), g(q))] for p, q in s.legs] for g in s.sym]
+        ms = matchings(n)
+        ix = {m: i for i, m in enumerate(ms)}
+        s.orb = np.full(len(ms), -1)
+        s.reps = []
+        perms = [[ix[tuple(sorted((lp[i], lp[j]) if lp[i] < lp[j] else (lp[j], lp[i]) for i, j in m))] for m in ms] for lp in s.lperm]
+        for i in range(len(ms)):
+            if s.orb[i] < 0:
+                for p in perms:
+                    s.orb[p[i]] = len(s.reps)
+                s.reps.append(ms[i])
+        s.bylen = {}
+        for m in ms:
+            s.bylen.setdefault(len(m), []).append(m)
+        s.off = {}
+        st = [4 ** (n - 1 - l) for l in range(n)]
+        for k, L in s.bylen.items():
+            if k:
+                s.off[k] = (np.array([[st[i] + st[j] for i, j in m] for m in L], dtype=np.int64) @ np.array(list(itertools.product((1, 2, 3), repeat=k)), dtype=np.int64).T).astype(np.int32)
+        t, legs = grow(np.array(1, dtype=np.int64), [], [s.sites[0]] + grow_order([s.sites[0]], s.sites[1:]))
+        s.Z = s.vector(t, legs)
+        ucheck(min(s.Z) >= 0 and s.Z[0] > 0, "Z >= 0")
+
+    def release(s):
+        """drop the large index tables (only `vector` needs them)."""
+        s.off = s.bylen = s.orb = None
+
+    def vector(s, t, legs):
+        """sum over each orbit of matchings of the coefficient."""
+        f = np.ascontiguousarray(t.transpose([legs.index(l) for l in s.legs])).reshape(-1)
+        del t
+        ucheck(amax(f) * 3 ** (s.n // 2) * 8 < I63, "coefficient range")  # sums below are in int64
+        out = [0] * len(s.reps)
+        pos = 0
+        for k, L in s.bylen.items():
+            v = np.concatenate([f[s.off[k][a : a + 2000]].astype(np.int64).sum(axis=1) for a in range(0, len(L), 2000)]) if k else f[:1]
+            for o, x in zip(s.orb[pos : pos + len(L)].tolist(), v.astype(np.int64).tolist()):
+                out[o] += x
+            pos += len(L)
+        return out
+
+    def quantum(s, sites, ops):
+        """ops: list of (coef Fraction, e, f, mid). Returns Fraction vector: sum coef <chi_e|P_mid|chi_f>, same units as Z."""
+        cl = Cluster(sites)
+        rest = [r for r in s.sites if r not in cl.ix]
+        kap = cluster_scale(cl)
+        tot = [F(0)] * len(s.reps)
+        for c, e, f, mid in ops:
+            g, den = cl.term(e, f, mid)
+            t = cl.classical(g)
+            gc = int(np.gcd.reduce(t.reshape(-1)))
+            t = t // max(gc, 1)
+            base, acc, scale = 1 << 24, [0] * len(s.reps), 1
+            while True:  # signed limbs keep every contraction inside int64
+                lo = ((t + base // 2) % base) - base // 2 if amax(t) >= base // 2 else t
+                v = s.vector(*grow(lo, list(cl.ext), grow_order(cl.sites, rest)))
+                acc = [x + scale * y for x, y in zip(acc, v)]
+                t = (t - lo) // base
+                scale *= base
+                if not t.any():
+                    break
+            fac = F(c) * gc / (den * kap)
+            tot = [x + fac * y for x, y in zip(tot, acc)]
+        return tot
+
+    def pair(s, i, j):
+        """n_i . n_j: three times the x x component, since the contracted coefficients are invariant under permutations of the axes."""
+        t, legs = grow(np.array(1, dtype=np.int64), [], [s.sites[0]] + grow_order([s.sites[0]], s.sites[1:]), (i, j))
+        return [3 * x for x in s.vector(t, legs)]
+
+
+def cluster_scale(cl):
+    """<psi|psi> of a cluster equals kappa times the classical weight tensor (15 per site); verified entrywise."""
+    t = cl.classical(cl.gram(cl.psi, cl.psi))
+    c, legs = grow(np.array(1, dtype=np.int64), [], [cl.sites[0]] + grow_order([cl.sites[0]], cl.sites[1:]))
+    c = c.transpose([legs.index(l) for l in cl.ext]).astype(np.int64)
+    a, b = int(t.reshape(-1)[0]), int(c.reshape(-1)[0])
+    g = math.gcd(a, b)
+    a, b = a // g, b // g
+    ucheck(amax(t) * b < I63 and amax(c) * a < I63 and (t * b == c * a).all(), "quantum/classical dictionary")
+    return F(a, b)
+
+
+# ---------- 3. trail sums: integer supersolutions for walks with finite memory ----------
+@lru_cache(None)
+def automaton(m):
+    ids, L, suc, rev = {((0, 0),): 0}, [((0, 0),)], [], []
+    for h in L:
+        used = {frozenset(e) for e in itertools.pairwise(h)}
+        row = []
+        for d in UD:
+            if frozenset(((0, 0), d)) in used:
+                row.append(-1)
+                continue
+            nh = [(0, 0)] + [(p[0] - d[0], p[1] - d[1]) for p in h]
+            while len(nh) > 1 and len(nh) - 1 + abs(nh[-1][0]) + abs(nh[-1][1]) > m:
+                nh.pop()
+            nh = tuple(nh)
+            if nh not in ids:
+                ids[nh] = len(L)
+                L.append(nh)
+            row.append(ids[nh])
+        suc.append(row)
+        rev.append((0, 0) in h[1:])
+    return np.array(suc), np.array(rev)
+
+
+def walk_sums(target, removed, m, R, centre, absorb):
+    """Integer P/GRID >= sum of trail weights from each site (fresh history) to target, in the plane minus `removed`.
+    absorb: stop at the first arrival, value 1. Otherwise count every arrival with its terminal pairing weight 1/3 or 1/5."""
+    suc, rev = automaton(m)
+    ns, side = len(rev), 2 * R + 1
+
+    def idx(p):
+        x, y = p[0] - centre[0], p[1] - centre[1]
+        ucheck(abs(x) < R and abs(y) < R, "strictly inside the box")
+        return (x + R) * side + y + R
+
+    X, Y = (g.ravel() for g in np.meshgrid(np.arange(-R, R + 1), np.arange(-R, R + 1), indexing="ij"))
+    w = np.where(rev, ceil_grid(F(1, 5)), ceil_grid(F(1, 3))).astype(np.int64)
+    dead, tg = [idx(r) for r in removed], idx(target)
+    src = np.zeros((side * side, ns), dtype=np.int64)
+    src[tg] = GRID if absorb else w
+    steps = []
+    for d in UD:
+        nx, ny = np.clip(X + d[0], -R, R), np.clip(Y + d[1], -R, R)
+        inward = ((X == R) & (d[0] == -1)) | ((X == -R) & (d[0] == 1)) | ((Y == R) & (d[1] == -1)) | ((Y == -R) & (d[1] == 1))
+        steps.append(((nx + R) * side + ny + R, np.flatnonzero(inward)))
+    cols = [(np.flatnonzero(suc[:, j] >= 0), suc[suc[:, j] >= 0, j]) for j in range(4)]
+
+    def apply(P, ww, one):
+        Q = np.zeros_like(P)
+        for (to, inn), (c, sj) in zip(steps, cols):
+            V = P[to]
+            V[inn] = np.maximum(V[inn], P[inn])
+            Q[:, c] += ww[c] * V[:, sj]
+        if one:
+            Q = (Q + GRID - 1) // GRID
+        if absorb:
+            Q[tg] = 0
+        Q += src if one else src / GRID
+        Q[dead] = 0
+        return Q
+
+    P = np.zeros((side * side, ns))  # float proposal (never trusted)
+    wf = w / GRID
+    for _ in range(3000):
+        Q = apply(P, wf, False)
+        dl = float(np.abs(Q - P).max())
+        P = Q
+        if dl < 1e-8:
+            break
+    P = np.ceil(P * GRID * (1 + 1e-6)).astype(np.int64) + 16
+    P[dead] = 0
+    for _ in range(400):  # integer verification of P >= src + ceil(sum w P')
+        ucheck(int(P.min()) >= 0 and int(P.max()) <= 64 * GRID, "walk range")
+        Q = apply(P, w, True)
+        if (Q <= P).all():
+            break
+        P = np.maximum(P, Q)
+    else:
+        raise RuntimeError("walk supersolution failed")
+    return lambda p: int(P[idx(p), 0])
+
+
+TAIL = 1  # grid units (1/2^26) added to every sum for trails of length >= 10^5 - 100 on the torus, L >= 10^5
+ucheck(F(162) * F(79, 81) ** ((10**5 - 100) // 4) < F(1, GRID), "winding tail")
+
+
+# ---------- 4. the structure factor by reflection positivity (README 2d) ----------
+def tilted_mass(m, lam0, eps):
+    """Exact check that the memory-m walk sums with weights 1/3 (fresh) and 1/5 (remembered site), tilted by lam0^(-dy), contract:
+    sum_j w_j lam0^(-dy_j) f(succ_j) <= (1 - eps) f with integers f > 0. Returns K = f(0) / (eps min f): then for every h the summed weight
+    of all walks from 0 that end at height h is at most K lam0^|h|."""
+    suc, rev = automaton(m)
+    lam0, eps = F(lam0), F(eps)
+    w = np.where(rev, 1 / 5, 1 / 3)
+    tilt = [F(1), 1 / lam0, F(1), lam0]
+    f = np.ones(len(rev))
+    for _ in range(300):  # float proposal: power iteration of the tilted sums
+        g = np.zeros(len(rev))
+        for j in range(4):
+            c = suc[:, j] >= 0
+            g[c] += w[c] * float(tilt[j]) * f[suc[c, j]]
+        f = g / g.max()
+    f = np.maximum(np.rint(f * (1 << 24)), 1).astype(np.int64)
+    den = lam0.numerator * lam0.denominator
+    ti = [int(x * den) for x in tilt]
+    ucheck(all(F(a, den) == b for a, b in zip(ti, tilt)) and 0 < lam0 < 1, "tilt")
+    ucheck(4 * 5 * max(ti) * int(f.max()) < I63 and 15 * den * int(f.max()) < I63 // eps.denominator, "mass range")
+    g = np.zeros(len(rev), dtype=np.int64)
+    for j in range(4):
+        c = suc[:, j] >= 0
+        g[c] += np.where(rev, 3, 5)[c] * ti[j] * f[suc[c, j]]  # 15 * weight
+    ucheck((g * eps.denominator <= 15 * den * f * (eps.denominator - eps.numerator)).all(), "walks decay")
+    return F(int(f[0])) / (eps * int(f.min()))
+
+
+def bernstein_nonneg(P, x0, x1, y0, y1, depth=14):
+    """Exact proof that the polynomial sum P[i][j] x^i y^j (rationals) is > 0 on [x0, x1] x [y0, y1]: all Bernstein coefficients of the pieces of a
+    subdivision are > 0."""
+    n, m = len(P) - 1, len(P[0]) - 1
+
+    def shift(row, a, h):  # coefficients of q(a + h u)
+        d = len(row) - 1
+        out = [F(0)] * (d + 1)
+        for i, c in enumerate(row):
+            for k in range(i + 1):
+                out[k] += c * math.comb(i, k) * a ** (i - k) * h**k
+        return out
+
+    def bern(row):
+        d = len(row) - 1
+        return [sum(F(math.comb(i, k), math.comb(d, k)) * row[k] for k in range(i + 1)) for i in range(d + 1)]
+
+    Q = [bern(shift(r, F(y0), F(y1) - F(y0))) for r in P]
+    Q = [list(c) for c in zip(*[bern(shift(list(c), F(x0), F(x1) - F(x0))) for c in zip(*Q)])]
+    den = math.lcm(*(q.denominator for r in Q for q in r))
+    Q = [[int(q * den) for q in r] for r in Q]  # integers; the splits below multiply by 2^degree
+
+    def split(row):  # de Casteljau at 1/2, all entries scaled by 2^degree
+        d = len(row) - 1
+        cur, left, right = list(row), [row[0] << d], [row[-1] << d]
+        for k in range(1, d + 1):
+            cur = [a + b for a, b in itertools.pairwise(cur)]
+            left.append(cur[0] << (d - k))
+            right.append(cur[-1] << (d - k))
+        return left, right[::-1]
+
+    todo, count = [(Q, 0, 0)], 0
+    while todo:
+        q, a, b = todo.pop()
+        count += 1
+        if min(min(r) for r in q) > 0:
+            continue
+        ucheck(min(q[0][0], q[0][-1], q[-1][0], q[-1][-1]) > 0 and a + b < 2 * depth and count < 200000, "polynomial positivity")
+        if n and (a <= b or not m):
+            parts = [split(list(c)) for c in zip(*q)]
+            todo += [([list(r) for r in zip(*[p[k] for p in parts])], a + 1, b) for k in (0, 1)]
+        else:
+            parts = [split(r) for r in q]
+            todo += [([p[k] for p in parts], a, b + 1) for k in (0, 1)]
+    return count
+
+
+def cheb(n):
+    """integer coefficients of T_0 .. T_n"""
+    T = [[1], [0, 1]]
+    while len(T) <= n:
+        a = [0] + [2 * c for c in T[-1]]
+        for i, c in enumerate(T[-2]):
+            a[i] -= c
+        T.append(a)
+    return T[: n + 1]
+
+
+def structure_certificate(alpha, a, lam0, tau, eps, m=8):
+    """README 2d. alpha: rationals alpha_0..alpha_X; a: dict (x, y) -> rational, x, y >= 0. Verifies the two polynomial inequalities and the decay
+    of the walks, and returns eta with 1 + chi >= sum_{x,y} mult(x) mult(y) a(x, y) C(x, y) - eta on every torus with even L >= 10^5."""
+    mult = lambda x: 1 if x == 0 else 2
+    lam0, tau, L = F(lam0), F(tau), 10**5
+    ucheck(0 < lam0 < tau < 1, "order")
+    delta = F(1, 10**5)
+    X, Yd = max(len(alpha) - 1, max(x for x, _ in a)), max(y for _, y in a)
+    # (i) (1 + t) - (1 - t) sum mult alpha_x t^x - delta (1 - t) > 0 on [0, tau]
+    p = [F(0)] * (len(alpha) + 1)
+    p[0], p[1] = 1 - delta, 1 + delta
+    for x, v in enumerate(alpha):
+        p[x] -= mult(x) * v
+        p[x + 1] += mult(x) * v
+    n1 = bernstein_nonneg([p], 0, 1, 0, tau)
+    # (ii) A(c) (1 + s) - (1 - s) sum mult mult a(x, y) T_x(c) s^y - delta (1 - s) > 0 on [-1, 1] x [0, tau]
+    T = cheb(X)
+    Q = [[F(0)] * (Yd + 2) for _ in range(X + 1)]
+    Q[0][0] -= delta
+    Q[0][1] += delta
+    for x, v in enumerate(alpha):
+        for i, c in enumerate(T[x]):
+            Q[i][0] += mult(x) * v * c
+            Q[i][1] += mult(x) * v * c
+    for (x, y), v in a.items():
+        for i, c in enumerate(T[x]):
+            Q[i][y] -= mult(x) * mult(y) * v * c
+            Q[i][y + 1] += mult(x) * mult(y) * v * c
+    n2 = bernstein_nonneg(Q, -1, 1, 0, tau)
+    # finite torus: the terms t^(L-y) and the spectrum above tau
+    sa, sq = sum(mult(x) * abs(v) for x, v in enumerate(alpha)), sum(mult(x) * mult(y) * abs(v) for (x, y), v in a.items())
+    ucheck(max(X, Yd) <= 20, "short range")
+    small = lambda q, k, bound: ucheck(float(k) * math.log2(q) * (1 - 1e-9) + 1 < math.log2(bound), "torus corrections")
+    small(tau, L - 20, float(delta) / (4 / (1 - tau) + float(sa + sq)) / (2 + float(sa)))
+    K = tilted_mass(m, lam0, eps)
+    # eta = (2 L sa + 2 sa + 2 sq) 2 K (lam0 / tau)^(L/2), decreasing in L for L >= 10^5
+    r = lam0 / tau
+    ucheck(L * (1 - r) > 4, "decreasing in L")
+    small(r, L // 2, 2.0**-100 / float((2 * L * sa + 2 * sa + 2 * sq) * 2 * K))
+    print(f"UPPER structure factor certificate: {n1} + {n2} pieces, walks contract at rate {float(lam0)}, spectrum cut {float(tau)}", flush=True)
+    return F(1, 1 << 100)
+
+
+# ---------- 5. exterior coefficients ----------
+def exterior_box(reg, m, R, line, turn, dmax, l1, l2):
+    """integer numerators over GRID**k: lower and upper ends for b_pi, pi in orbit representatives."""
+    n, legs = reg.n, reg.legs
+    ctr = (max(p[0] for p in reg.sites) // 2, max(p[1] for p in reg.sites) // 2)
+    seen, U = {}, {}
+    for j in range(n):
+        o = min(lp[j] for lp in reg.lperm)
+        if o not in seen:
+            seen[o] = walk_sums(legs[o][1], reg.sites, m, R, ctr, False)
+    for i in range(n):
+        for j in range(i + 1, n):
+            v = []
+            for a, b in ((i, j), (j, i)):
+                lp = next(q for q in reg.lperm if q[b] in seen)
+                v.append(seen[lp[b]](legs[lp[a]][1]) + TAIL)
+            U[i, j] = min(v)
+    sites = set(reg.sites)
+    fl = lambda q: math.floor(F(q) * GRID)
+    wl, wt = F(line), F(turn)
+    # explicit trails; weights kept as integers over GRID, rounded down
+    il, it_, i5 = fl(wl), fl(wt), fl(F(1, 5))
+    single, paths = {}, {}
+    out_ix = {q: i for i, (_, q) in enumerate(legs)}
+    for i, (p, q) in enumerate(legs):
+        acc, vis, used = {}, {}, set()
+
+        def go(s, back, l, w, simple, tr):
+            if not vis.get(s):
+                if s in out_ix:
+                    acc[out_ix[s]] = acc.get(out_ix[s], 0) + w
+                    if simple and l <= l2 and out_ix[s] > i:
+                        paths.setdefault((i, out_ix[s]), []).append((frozenset(tr + (s,)), w))
+            else:
+                simple = False
+            if l == l1:
+                return
+            first = not vis.get(s)
+            vis[s] = vis.get(s, 0) + 1
+            for d in UD:
+                t = (s[0] + d[0], s[1] + d[1])
+                e = frozenset((s, t))
+                if t in sites or e in used:
+                    continue
+                used.add(e)
+                go(t, d, l + 1, w * ((il if d == back else it_) if first else i5) // GRID, simple, tr + (s,))
+                used.remove(e)
+            vis[s] -= 1
+
+        go(q, (q[0] - p[0], q[1] - p[1]), 0, GRID, True, ())
+        single[i] = acc
+    lo1 = {}
+    for i, j in U:
+        a, b = legs[i][1], legs[j][1]
+        v = max(single[i].get(j, 0), single[j].get(i, 0)) // 3
+        if abs(a[0] - b[0]) + abs(a[1] - b[1]) == 1:
+            v = max(v, fl(F(1, 9)))
+        lo1[i, j] = v
+    allv = sorted({v for L in paths.values() for s, _ in L for v in s})
+    bit = {v: k for k, v in enumerate(allv)}
+    words = len(allv) // 62 + 1
+    arr = {}
+    for k, L in paths.items():
+        L.sort(key=lambda z: -z[1])
+        M = np.zeros((len(L), words), dtype=np.int64)
+        for r, (s, _) in enumerate(L):
+            for v in s:
+                M[r, bit[v] // 62] |= 1 << (bit[v] % 62)
+        arr[k] = M, np.array([w for _, w in L], dtype=np.int64)
+    term = (1 + dmax / 5) / (1 + dmax / 3)
+    lo, hi = [], []
+    for q in reg.reps:
+        h = math.prod(U[p] for p in q)
+        l = 0
+        if len(q) == 0:
+            l = 1
+        elif len(q) == 1:
+            h = min(h, ceil_grid(F(1, 3)))
+            l = lo1[q[0]]
+        elif len(q) == 2 and q[0] in arr and q[1] in arr:
+            (A, wa), (B, wb) = arr[q[0]], arr[q[1]]
+            dis = np.ones((len(wa), len(wb)), dtype=bool)
+            for z in range(words):
+                dis &= (A[:, None, z] & B[None, :, z]) == 0
+            sb = [int(x) for x in (dis * (wb[None, :])).sum(axis=1)]
+            l = math.floor(term / 9 * sum(int(x) * y for x, y in zip(wa, sb)))
+        ucheck(0 <= l <= h, "box order")
+        lo.append(l)
+        hi.append(h)
+    return (lo, hi), U
+
+
+# ---------- 5b. exterior of the 3 x 3 block with block-state step weights (README 3a) ----------
+LATTICE = ((1, 0, 0, 1), (0, -1, 1, 0), (-1, 0, 0, -1), (0, 1, -1, 0), (1, 0, 0, -1), (-1, 0, 0, 1), (0, 1, 1, 0), (0, -1, -1, 0))
+BW, BO = 64, 20  # bitboards: the site (x, y), -20 <= x, y < 40, is the bit x + 20 + 64 (y + 20); an edge is the bit of its left / lower site
+PSITE = sum(1 << (x + BW * y) for x in range(3) for y in range(3) if (x, y) != (1, 1))
+PHOR = sum(1 << (x + 1 + BW * y) for x in range(-1, 3) for y in range(3))
+PVER = sum(1 << (x + BW * (y + 1)) for x in range(3) for y in range(-1, 3))
+UP60 = 1 << 60
+FINE = 1 << 50  # unit of the trail weights
+
+
+def state_decode(key):
+    """block state (removed edges at the 9 sites, visited ring sites) -> sets in block coordinates, centre (1, 1)"""
+    cut = {((x, y), (x + 1, y)) for x in range(-1, 3) for y in range(3) if key[0] >> (x + 1 + BW * y) & 1}
+    cut |= {((x, y), (x, y + 1)) for x in range(3) for y in range(-1, 3) if key[1] >> (x + BW * (y + 1)) & 1}
+    return cut, {(x, y) for x in range(3) for y in range(3) if key[2] >> (x + BW * y) & 1}
+
+
+def state_encode(cut, marks):
+    h = v = 0
+    for p, q in cut:
+        a, b = min(p, q), max(p, q)
+        if b[0] > a[0]:
+            h |= 1 << (a[0] + 1 + BW * a[1])
+        else:
+            v |= 1 << (a[0] + BW * (a[1] + 1))
+    return h, v, sum(1 << (x + BW * y) for x, y in marks)
+
+
+def state_images(key):
+    """the images of a state under the 8 symmetries about the centre, each with the images of the four directions"""
+    cut, marks = state_decode(key)
+    out = []
+    for m in LATTICE:
+        g = lambda p, m=m: (1 + m[0] * (p[0] - 1) + m[1] * (p[1] - 1), 1 + m[2] * (p[0] - 1) + m[3] * (p[1] - 1))
+        im = state_encode({(g(p), g(q)) for p, q in cut}, {g(p) for p in marks})
+        out.append((im, [UD.index((m[0] * d[0] + m[1] * d[1], m[2] * d[0] + m[3] * d[1])) for d in UD]))
+    return out
+
+
+class StateWeights:
+    """Exact lower bounds (integers / GRID) of the step weights at a fresh site for chosen block states. The exterior of the block is an
+    arbitrary subgraph with marks: b_empty = 1, 0 <= b_pi <= prod U_ij (<= 1/3 for one pair)."""
+
+    def __init__(s, A, U):
+        ms = matchings(A.n)
+        s.A = A
+        ucheck(len(ms[0]) == 0, "empty matching first")
+        s.hi = [UP60]  # upper ends in units of 2^-60, rounded up
+        for q in ms[1:]:
+            h = math.prod(U[p] for p in q)
+            if len(q) == 1:
+                h = min(h, ceil_grid(F(1, 3)))
+            s.hi.append(-((-h * UP60) // GRID ** len(q)))
+        s.hif = np.array(s.hi, dtype=np.float64) / UP60
+        s.table = {}
+        # offsets as in Region, with the first pair along x only: without marked factors the coefficients are invariant under permutations of the axes
+        st = [4 ** (A.n - 1 - l) for l in range(A.n)]
+        axes = lambda k: np.array(list(itertools.product((1,), *[(1, 2, 3)] * (k - 1))), dtype=np.int64).T
+        s.off = {k: (np.array([[st[i] + st[j] for i, j in m] for m in L], dtype=np.int64) @ axes(k)).astype(np.int32) for k, L in A.bylen.items() if k}
+
+    def contract(s, cut, marks):
+        """coefficient vector of the block with the edges `cut` removed and the sites `marks` carrying lambda_1"""
+        cut = {frozenset(e) for e in cut}
+        t, legs = np.array(1, dtype=np.int64), []
+        for v in [s.A.sites[0]] + grow_order([s.A.sites[0]], s.A.sites[1:]):
+            nb = [(v[0] + d[0], v[1] + d[1]) for d in UD]
+            gone = [k for k in range(4) if frozenset((v, nb[k])) in cut]
+            ucheck(v not in marks or gone, "lambda_1 with at most three edges")  # so no fourth moments are needed
+            ten = (SL if v in marks else ST).copy()
+            for k in gone:  # a removed edge or leg carries only the constant term
+                np.moveaxis(ten, k, 0)[1:] = 0
+            a = [i for i, l in enumerate(legs) if l[1] == v]
+            b = [nb.index(legs[i][0]) for i in a]
+            t = exact_contract(t, ten, a, b)
+            legs = [l for i, l in enumerate(legs) if i not in a] + [(v, q) for i, q in enumerate(nb) if i not in b]
+        f = np.ascontiguousarray(t.transpose([legs.index(l) for l in s.A.legs])).reshape(-1)
+        ucheck(amax(f) * 3 ** (s.A.n // 2) < I63, "coefficient range")
+        v = [f[:1].astype(np.int64)]
+        for k in range(1, s.A.n // 2 + 1):
+            v += [3 * f[s.off[k][a : a + 2000]].astype(np.int64).sum(axis=1) for a in range(0, len(s.off[k]), 2000)]
+        return np.concatenate(v)
+
+    def add(s, key):
+        """compute the weights of one state and store them for all its images"""
+        cut, marks = state_decode(key)
+        c = (1, 1)
+        ucheck(c not in marks and any(c in e for e in cut), "fresh centre with its entry edge removed")
+        za = s.contract(cut, marks)
+        ucheck(int(za.min()) >= 0 and za[0] > 0, "positive denominator")
+        zaf = za.astype(np.float64)
+        w = []
+        for d in UD:
+            e = (c, (1 + d[0], 1 + d[1]))
+            if e in cut or e[::-1] in cut:
+                w.append(0)
+                continue
+            zb = s.contract(cut | {e}, marks | {c})
+            zbf = zb.astype(np.float64)
+            a, b = 0.0, 1.0  # float proposal of the minimal ratio (never trusted)
+            for _ in range(45):
+                v = (a + b) / 2
+                r = zbf - v * zaf
+                if r[0] + float(np.minimum(r[1:], 0) @ s.hif[1:]) >= 0:
+                    a = v
+                else:
+                    b = v
+            W = math.floor(a / 3 * GRID) - 2
+            # (1/3) sum b zb / sum b za >= W / GRID  <=>  sum b (GRID zb - 3 W za) >= 0 for all b in the box
+            ucheck(0 < W < GRID, "weight range")
+            neg = np.flatnonzero(zbf * GRID - 3.0 * W * zaf < 1e-6 * GRID * (zbf + zaf))  # contains every negative coefficient
+            r = [GRID * x - 3 * W * y for x, y in zip(zb[neg].tolist(), za[neg].tolist())]
+            r0 = GRID * int(zb[0]) - 3 * W * int(za[0])
+            ucheck(r0 > 0 and r0 * UP60 + sum(x * s.hi[i] for i, x in zip(neg.tolist(), r) if x < 0) >= 0, "step weight")
+            w.append(W)
+        for im, perm in state_images(key):
+            x = [0] * 4
+            for j in range(4):
+                x[perm[j]] = w[j]
+            s.table[im] = x
+
+
+def exterior_trails(reg, leg, limit, table, wl, wt, stats=None, simple=None):
+    """Trails outside the block from the outer site of `leg` (entered through the leg). Returns for every leg the summed weight (integer / FINE,
+    rounded down) of the trails of at most `limit` edges stopped at their first arrival at its outer site. Step weights: at a fresh site whose block
+    state is in `table` the weights of README 3a, else the universal ones; 1/5 at a second passage. stats collects the weight per block state; simple
+    collects the self-avoiding trails to legs of larger index: (sites, ring sites of the blocks whose state was used, weight, universal weight)."""
+    p, q = reg.legs[leg]
+    ucheck(limit < 17 and all(-1 <= c <= 4 for _, o in reg.legs for c in o), "inside the bitboard")
+    site = lambda o: 1 << (o[0] + BO + BW * (o[1] + BO))
+    out = {site(o): i for i, (_, o) in enumerate(reg.legs)}
+    acc = [0] * reg.n
+    hor = ver = 0
+    for x, y in reg.sites:  # the edges of the block are absent
+        hor |= site((x, y)) | site((x - 1, y))
+        ver |= site((x, y)) | site((x, y - 1))
+    i5 = GRID // 5
+
+    def go(b, pos, back, left, w, u, hor, ver, seen, twice, near):
+        fresh = not seen & b
+        if fresh and seen:
+            i = out.get(b)
+            if i is not None:
+                acc[i] += w
+                if simple is not None and not twice and i > leg:
+                    simple.setdefault((leg, i), []).append((seen | b, near, w, u))
+        if not left:
+            return
+        ww = None
+        if fresh:
+            s = pos - 1 - BW  # the lower left corner of the 3 x 3 block around the site
+            if not (twice >> s) & PSITE:
+                key = ((hor >> (s - 1)) & PHOR, (ver >> (s - BW)) & PVER, (seen >> s) & PSITE)
+                ww = table.get(key)
+                if stats is not None:
+                    stats[key] = stats.get(key, 0) + w
+                if ww is not None:
+                    near |= PSITE << s
+            seen |= b
+        else:
+            twice |= b
+        for j in range(4):
+            if j == 0:
+                e, h, nb, np_ = b, True, b << 1, pos + 1
+            elif j == 1:
+                e, h, nb, np_ = b, False, b << BW, pos + BW
+            elif j == 2:
+                e, h, nb, np_ = b >> 1, True, b >> 1, pos - 1
+            else:
+                e, h, nb, np_ = b >> BW, False, b >> BW, pos - BW
+            if (hor if h else ver) & e:
+                continue
+            g = (wl if j == back else wt) if fresh else i5
+            v = g if ww is None else ww[j]
+            go(nb, np_, j, left - 1, w * v // GRID, u * g // GRID, hor | e if h else hor, ver if h else ver | e, seen, twice, near)
+
+    go(site(q), q[0] + BO + BW * (q[1] + BO), UD.index((q[0] - p[0], q[1] - p[1])), limit, FINE, FINE, hor, ver, 0, 0, 0)
+    return acc
+
+
+def leg_classes(reg):
+    return sorted({min(lp[j] for lp in reg.lperm) for j in range(reg.n)})
+
+
+def choose_states(reg, wl, wt, count, limit=10):
+    """the `count` most frequent block states (up to symmetry) of the trails of at most `limit` edges; any list is valid"""
+    st, tot = {}, {}
+    for i in leg_classes(reg):
+        exterior_trails(reg, i, limit, {}, wl, wt, stats=st)
+    for k, v in st.items():
+        c = min(im for im, _ in state_images(k))
+        tot[c] = tot.get(c, 0) + v
+    return sorted(tot, key=lambda c: (-tot[c], c))[:count]
+
+
+def improve_box(reg, box, U, line, turn, dmax, count, l1, l2):
+    """better lower ends for one pair and for two pairs of legs of the 3 x 3 block (README 2, 3a)"""
+    lo, hi = list(box[0]), list(box[1])
+    wl, wt = math.floor(F(line) * GRID), math.floor(F(turn) * GRID)
+    W = StateWeights(reg, U)
+    for key in choose_states(reg, wl, wt, count):
+        W.add(key)
+    acc = {i: exterior_trails(reg, i, l1, W.table, wl, wt) for i in leg_classes(reg)}
+    paths = {}
+    for i in range(reg.n):
+        exterior_trails(reg, i, l2, W.table, wl, wt, simple=paths)
+    words = 60 * BW // 62 + 1
+    split = lambda v: [(v >> (62 * k)) & ((1 << 62) - 1) for k in range(words)]
+    col = lambda L, k: np.array([z[k] for z in L], dtype=np.int64)
+    arr = {k: (np.array([split(z[0]) for z in L], dtype=np.int64), np.array([split(z[1]) for z in L], dtype=np.int64), col(L, 2), col(L, 3)) for k, L in paths.items()}
+
+    def both(x, y):
+        """sum over vertex-disjoint T1 in x, T2 in y of w(T1) w(T2); T2 with its state weights only if T1 avoids the blocks used for them"""
+        (S1, _, w1, _), (S2, N2, w2, u2) = arr[x], arr[y]
+        dis, far = np.ones((len(w1), len(w2)), dtype=bool), np.ones((len(w1), len(w2)), dtype=bool)
+        for z in range(words):
+            if S1[:, z].any():
+                dis &= (S1[:, None, z] & S2[None, :, z]) == 0
+                far &= (S1[:, None, z] & N2[None, :, z]) == 0
+        g = np.where(dis, np.where(far, np.maximum(w2, u2)[None, :], u2[None, :]), 0).sum(axis=1)
+        return sum(int(a) * int(b) for a, b in zip(w1, g))
+
+    term = (1 + dmax / 5) / (1 + dmax / 3)
+    for n, q in enumerate(reg.reps):
+        if len(q) == 1:
+            lo[n] = max(lo[n], max(acc[lp[a]][lp[b]] for lp in reg.lperm for a, b in (q[0], q[0][::-1]) if lp[a] in acc) * GRID // (3 * FINE))
+        elif len(q) == 2 and q[0] in arr and q[1] in arr:
+            lo[n] = max(lo[n], math.floor(term / 9 * max(both(q[0], q[1]), both(q[1], q[0])) * GRID**2 / FINE**2))
+        ucheck(0 <= lo[n] <= hi[n], "box order")
+    return lo, hi
+
+
+def box_max_ok(reg, lo, hi, x, v):
+    """exact: sum b_pi (x_pi - v Z_pi) <= 0 for all b in the box."""
+    s = F(0)
+    den = [GRID ** len(q) for q in reg.reps]
+    acc = {}
+    for q, l, h, a, z, d in zip(reg.reps, lo, hi, x, reg.Z, den):
+        r = a - v * z
+        acc[d] = acc.get(d, F(0)) + r * (h if r > 0 else l)
+    for d, a in acc.items():
+        s += a / d
+    return s <= 0
+
+
+def box_max_float(reg, lo, hi, x):
+    g = [float(GRID) ** len(q) for q in reg.reps]
+    l = np.array([a / b for a, b in zip(lo, g)])
+    h = np.array([a / b for a, b in zip(hi, g)])
+    x = np.array([float(a / reg.Z[0]) for a in x])
+    z = np.array([float(F(a, reg.Z[0])) for a in reg.Z])
+    a, b = -100.0, 100.0
+    for _ in range(70):
+        v = (a + b) / 2
+        r = x - v * z
+        if float(np.where(r > 0, h, l) @ r) > 0:
+            a = v
+        else:
+            b = v
+    return b
+
+
+# ---------- 6. the certificate ----------
+def combine(*terms):
+    out = [F(0)] * len(terms[0][1])
+    for c, v in terms:
+        out = [a + c * b for a, b in zip(out, v)]
+    return out
+
+
+def upper_data(m_step=8, m_ext=8, n_states=60, l_pair=16, l_two=12):
+    """Everything that does not depend on (lam, t): boxes of the exterior coefficients, quantum terms, near pairs."""
+    T0 = time.time()
+    say = lambda *a: print(f"UPPER [{time.time() - T0:6.1f}s]", *a, flush=True)
+    # correlations across a deleted site, in every subgraph: c opposite, d perpendicular
+    hit = walk_sums((1, 0), [(0, 0)], m_step, 11, (0, 0), True)
+    c, d = F(hit((-1, 0)) + TAIL, GRID), F(hit((0, 1)) + TAIL, GRID)
+    ucheck(c <= d, "c <= d")
+
+    def step(x, y):
+        ucheck(1 + (x + y) / 3 < F(5, 3), "A < 5/3")
+        return (1 + x / 5) / (3 * (1 + (x + y) / 3))
+
+    line, turn = step(c, 2 * d), step(d, c + d)
+    say(f"c<={float(c):.6f} d<={float(d):.6f} weights line {float(line):.6f} turn {float(turn):.6f}")
+    B = Region(2, 4)
+    boxB, _ = exterior_box(B, m_ext, 9, line, turn, d, 10, 8)
+    xb0, xb1, yb1, yb0 = (0, 1), (0, 0), (0, 2), (0, 3)
+    V = {"I4": B.quantum([xb0, yb1, xb1, yb0], [(F(2), (xb0, xb1), (yb1, yb0), (xb0, yb1))])}
+    V["B"] = {(0, 3): B.pair((0, 0), (0, 3)), (1, 3): B.pair((0, 0), (1, 3))}
+    say("2 x 4 block", len(B.reps))
+    A = Region(3, 3)
+    boxA, UA = exterior_box(A, m_ext, 9, line, turn, d, 4, 3)
+    boxA = improve_box(A, boxA, UA, line, turn, d, n_states, l_pair, l_two)
+    say("3 x 3 block and its exterior box", len(A.reps))
+
+    # e0 = (x0, y0); the multiplicities count the pairs (e, f) of edges equal to or touching e0, up to symmetry
+    x0, y0 = (1, 1), (1, 2)
+    e0 = (x0, y0)
+    pairs = [  # (multiplicity of the unordered pair class, e, f)
+        (4, (x0, (2, 1)), (x0, (2, 1))),
+        (2, (x0, (1, 0)), (x0, (1, 0))),
+        (2, (x0, (0, 1)), (x0, (2, 1))),
+        (4, (x0, (2, 1)), (x0, (1, 0))),
+        (4, (x0, (1, 0)), (y0, (2, 2))),
+        (2, (x0, (0, 1)), (y0, (2, 2))),
+        (2, (x0, (2, 1)), (y0, (2, 2))),
+    ]
+    ucheck(sum(q[0] for q in pairs) + 1 == 21, "21 unordered pairs with repetition of the 6 touching edges (1 = straight path)")
+    zero = [F(0)] * len(A.reps)
+    V["E0"], V["OV"], V["TT"] = A.quantum([x0, y0], [(F(1), e0, e0, None)]), zero, zero
+    for mu, e, f in pairs:
+        sites = list(dict.fromkeys([x0, y0, *e, *f]))
+        V["TT"] = combine((1, V["TT"]), (mu * (1 if e == f else 2), A.quantum(sites, [(F(1), e, f, e0)])))
+        if e == f:
+            V["OV"] = combine((1, V["OV"]), (mu, A.quantum(sites, [(F(1), e0, f, None)])))
+    say("quantum terms")
+    V["A"] = {(0, 0): A.Z}  # C(x, y) with 0 <= x <= y <= 2
+    for q, (i, j) in {(0, 1): ((1, 1), (1, 2)), (1, 1): ((0, 1), (1, 0)), (0, 2): ((0, 1), (2, 1)), (1, 2): ((0, 0), (1, 2)), (2, 2): ((0, 0), (2, 2))}.items():
+        ucheck(tuple(sorted((abs(i[0] - j[0]), abs(i[1] - j[1])))) == q, "pair class")
+        V["A"][q] = A.pair(i, j)
+    say("near pairs")
+    return dict(A=A, B=B, boxA=boxA, boxB=boxB, V=V)
+
+
+def functional(V, lam, t):
+    """2 E[K] of inequality (3), without the straight path term"""
+    c0 = (1 + 2 * lam * t) - (2 * t + lam * t * t) + t * t
+    cf = -(2 * t + lam * t * t) + 2 * t * t
+    return combine((2 * c0, V["E0"]), (2 * cf, V["OV"]), (2 * t * t, V["TT"]))
+
+
+def certify5(o, lam, t, words, eqs, eq_den, alpha, coef, walk):
+    """True iff gamma_L <= lam is proved for all even L >= 10^5 with the trial vectors (1 - t H) Phi - sum_p D_p."""
+    lam, t = F(lam), F(t)
+    ucheck(lam > 0 and t >= 0, "domain")
+    T0 = time.time()
+    say = lambda *a: print(f"UPPER [{time.time() - T0:6.1f}s]", *a, flush=True)
+    A, B, V = o["A"], o["B"], o["V"]
+    # 1 + chi >= sum mult mult coef(x, y) C(x, y) - eta
+    eta = structure_certificate(alpha, coef, *walk)
+    SA, SB = [(F(0), A.Z)], [(F(0), B.Z)]
+    for (x, y), v in coef.items():
+        m = v * (1 if x == 0 else 2) * (1 if y == 0 else 2)
+        q = (min(x, y), max(x, y))
+        ucheck(q in V["A"] or q in V["B"], "structure factor inside the blocks")
+        (SA if q in V["A"] else SB).append((-9 * lam * m, V["A"][q] if q in V["A"] else V["B"][q]))
+    D = Dress(words)
+    XA, XB = dress_exact(D, lam, t, A, B)
+    say("dressing vectors")
+    EA, EB = equality_vectors(A, B, eqs, eq_den)
+    say(f"{len(eqs)} translation equalities")
+    # Psi != 0: otherwise 6 <= n = <Phi, Phi> / N = t h1 + <Phi, D> / N
+    PA = phi_dress(D, A)
+    ucheck(box_max_ok(A, *o["boxA"], combine((2 * t, V["E0"]), (F(1), PA)), F(5)), "trial vector nonzero")
+    X = combine((F(1), functional(V, lam, t)), *SA, (F(1), XA), (F(1), EA))
+    Y = combine((2 * t * t, V["I4"]), *SB, (F(1), XB), (F(1), EB))
+    v4 = F(math.ceil(box_max_float(B, *o["boxB"], Y) * 10**7) + 1, 10**7)
+    ucheck(box_max_ok(B, *o["boxB"], Y, v4), "2 x 4 block")
+    need = 6 * lam - 9 * lam * (1 + eta) - v4  # (3) with chi replaced by its lower bound
+    fl = box_max_float(A, *o["boxA"], X)
+    print(f"UPPER 2 x 4 block <= {float(v4):.6f}; 3 x 3 block float max {fl:.6f}, need <= {float(need):.6f}", flush=True)
+    o["float_margin"] = float(need) - fl
+    return box_max_ok(A, *o["boxA"], X, need)
+
+
+# ---------- 7. plaquette dressings (README 2b): D_p = Y_p Omega on the plaquettes with even corner, all terms exact ----------
+PLAQ = ((0, 0), (1, 0), (1, 1), (0, 1))  # sites of the plaquette p with corner (0, 0), cyclic order
+
+
+class Field:
+    """Matrix arithmetic. p: exact arithmetic modulo a prime p < 2^21 on float64 arrays of integers (all partial sums are integers below
+    2^53); p = None: plain float64; mag: every input is replaced by its absolute value, so results bound the exact ones."""
+
+    def __init__(s, p=None, mag=False):
+        s.p, s.mag, s.den = p, mag, 1
+
+    def red(s, x):
+        """a representative modulo p of size at most p / 2 + 1 (exact: all numbers involved are integers below 2^53)"""
+        if s.p is None:
+            return x
+        q = x * (1.0 / s.p)
+        np.rint(q, out=q)
+        q *= s.p
+        return np.subtract(x, q, out=q)
+
+    def num(s, q):  # a rational coefficient
+        q = F(q)
+        if s.p is None:
+            return abs(float(q)) if s.mag else float(q)
+        r = q.numerator % s.p * pow(q.denominator, -1, s.p) % s.p
+        return float(r - s.p if r > s.p // 2 else r)
+
+    def arr(s, x):
+        x = np.asarray(x)
+        if s.p is not None:
+            ucheck(x.dtype.kind == "i", "integer input")
+            return s.red((x % s.p).astype(np.float64))
+        return np.abs(x.astype(np.float64)) if s.mag else x.astype(np.float64)
+
+    def dot(s, a, b):
+        if s.p is not None:
+            ucheck(a.shape[1] * (s.p // 2 + 1) ** 2 < B53, "modular product range")
+        return s.red(a @ b)
+
+    def tdot(s, a, b, ia, ib):
+        """tensordot over the axes ia, ib"""
+        ra, rb = [i for i in range(a.ndim) if i not in ia], [i for i in range(b.ndim) if i not in ib]
+        k = math.prod(a.shape[i] for i in ia)
+        r = s.dot(a.transpose(ra + list(ia)).reshape(-1, k), b.transpose(list(ib) + rb).reshape(k, -1))
+        return r.reshape([a.shape[i] for i in ra] + [b.shape[i] for i in rb])
+
+    def mul(s, c, a):
+        return s.red(s.num(c) * a)
+
+
+# real Pauli basis of a double leg (bra index, ket index); the row for sigma^y is the real antisymmetric matrix i sigma^y
+WP = np.array([[1, 0, 0, 1], [0, 1, 1, 0], [0, 1, -1, 0], [1, 0, 0, -1]], dtype=np.int64)
+# bond metric: sum L[a a'] EPS[a b] EPS[a' b'] R[b b'] = (1/2) sum_k BM[k] L^[k] R^[k], L^ = WP L, R^ = WP R (checked)
+BM = np.array([1, -1, 1, -1], dtype=np.int64)
+ucheck((WP.T @ np.diag(BM) @ WP == 2 * np.kron(EPS, EPS)).all(), "bond metric")
+
+
+def on(op, k, i, v):
+    """one-site or two-site integer operator acting on the sites i (tuple) of the vector v of shape (5,)*k + (m,)"""
+    return ap1(op, v, i[0]) if len(i) == 1 else ap2(op, v, *i)
+
+
+class Dress:
+    """All local expectations of D_p. Shapes: vectors (5,)*k + legs. Legs are double legs in the basis WP; closing signs as in Cluster."""
+
+    def __init__(s, words):
+        """words: list of (Fraction, [operators]); an operator is ('P', i, j), ('S', i) or ('H', i, j) = 2 S_i.S_j on positions of PLAQ,
+        applied right to left; symmetrised over the 8 symmetries of the plaquette with the sublattice sign (total sum, not average)."""
+        s.cl = Cluster(PLAQ)
+        psi = s.cl.psi
+        ucheck([l[0] for l in s.cl.ext] == [p for p in PLAQ for _ in range(2)], "leg order")
+        h2 = 2 * np.kron(OPZ, OPZ) + np.kron(OPP, OPM) + np.kron(OPM, OPP)
+        den = math.lcm(*[F(c).denominator for c, _ in words])
+        d = 0
+        top = max(sum(o[0] == "P" for o in w) for _, w in words)
+        for c, w in words:
+            for r in range(4):
+                for f in (1, -1):
+                    pm = [(r + f * i) % 4 for i in range(4)]
+                    v = psi
+                    for o in reversed(w):
+                        m = {"P": P70, "S": OPZ, "H": h2}[o[0]]
+                        ucheck(amax(v) < 1 << 45, "word range")
+                        v = on(m, 4, tuple(pm[i] for i in o[1:]), v)
+                    co = int(F(c) * den) * 70 ** (top - sum(o[0] == "P" for o in w)) * (1 if r % 2 == 0 else -1)
+                    ucheck(abs(co) * amax(v) < 1 << 58, "word sum range")
+                    d = d + co * v
+                    ucheck(amax(d) < 1 << 59, "word sum range")
+        g = int(np.gcd.reduce(d.reshape(-1)))
+        s.psi, s.d, s.scale = psi, d // g, F(g, den * 70**top)  # D_p = scale * d
+        # later int64 products multiply s.d by at most 25 * 70 (one P70), 12^3 (metric) and small constants: all stay below 2^63
+        ucheck(amax(s.d) < 1 << 38, "dressing vector range")
+        # the range of Y_p is orthogonal to the ground states of the plaquette: s.d is annihilated by psi^T met
+        ucheck(amax(s.cl.gram(psi, s.d)) == 0, "dressing orthogonal to the plaquette ground space")
+        s.ext = s.cl.ext
+
+    # ---- double tensors ----
+    @staticmethod
+    def double(K, bra, ket, mets, opened):
+        """sum over the closed sites of met * bra * ket; result axes: for every opened site (bra index, ket index), then the double legs in
+        the basis WP. bra, ket: (5,)*k + (2,)*n (already reduced), mets: metric of closed sites only."""
+        k = bra.ndim - (bra.ndim - len(mets))
+        n = bra.ndim - k
+        closed = [i for i in range(k) if i not in opened]
+        m = np.ones((1,))
+        for _ in closed:
+            m = np.multiply.outer(m, MET.astype(np.float64)).reshape(-1)
+        b = bra.transpose(closed + list(opened) + list(range(k, k + n))).reshape(5 ** len(closed), -1)
+        t = ket.transpose(closed + list(opened) + list(range(k, k + n))).reshape(5 ** len(closed), -1)
+        g = K.dot(K.red(b * m[:, None]).T, t)
+        o = len(opened)
+        g = g.reshape((5,) * o + (2,) * n + (5,) * o + (2,) * n)
+        g = g.transpose([x for i in range(o) for x in (i, o + n + i)] + [x for l in range(n) for x in (o + l, 2 * o + n + l)]).reshape((25,) * o + (4,) * n)
+        w = np.abs(WP).astype(np.float64) if K.mag else WP.astype(np.float64)
+        for l in range(n):
+            g = np.moveaxis(K.red(np.tensordot(w, g, axes=(1, o + l))), 0, o + l)
+        return g
+
+
+@lru_cache(None)
+def leg_signs(par):
+    """sign conventions of Cluster.classical for legs at sites of the given parities; 0 for an odd number of sigma^y"""
+    n = len(par)
+    ny = np.zeros((4,) * n, dtype=np.int8)
+    sg = np.ones((4,) * n, dtype=np.int8)
+    for l in range(n):
+        sh = [1] * n
+        sh[l] = 4
+        ny = ny + np.array([0, 0, 1, 0], dtype=np.int8).reshape(sh)
+        sg = sg * np.array([1] + [par[l]] * 3, dtype=np.int8).reshape(sh)
+    return np.where(ny % 2 == 1, 0, np.where(ny % 4 == 2, -1, 1) * sg).astype(np.int8)
+
+
+def close_legs(K, t, legs):
+    """real part and sign conventions of Cluster.classical: legs (site, outer neighbour); odd numbers of sigma^y cancel in the real part"""
+    f = leg_signs(tuple(parity(l[0]) for l in legs))
+    return t * (np.abs(f) if K.mag else f)
+
+
+class Assembler:
+    """classical tensors on growing site sets of a block, all with the same scale: weight 15 per site, ferromagnetic convention"""
+
+    def __init__(s, K, region):
+        s.K, s.reg, s.acc = K, region, {}
+
+    def add(s, sites, legs, t, coef):
+        """add coef * t (t closed with close_legs) to the accumulated tensor of the site set"""
+        key = frozenset(sites)
+        if s.K.mag:  # the magnitude pass also collects the common denominator
+            s.K.den = math.lcm(s.K.den, F(coef).denominator)
+        t = s.K.mul(coef, t)
+        if key not in s.acc:
+            s.acc[key] = (t, list(legs))
+        else:
+            t0, l0 = s.acc.pop(key)
+            t0 += t.transpose([legs.index(l) for l in l0])
+            s.acc[key] = (s.K.red(t0), l0)
+
+    def grow(s, sites, new):
+        """integrate a further site into the accumulated tensor of `sites`"""
+        t, legs = s.acc.pop(frozenset(sites))
+        nb = [(new[0] + d[0], new[1] + d[1]) for d in UD]
+        a = [i for i, l in enumerate(legs) if l[1] == new]
+        b = [nb.index(legs[i][0]) for i in a]
+        t = s.K.red(np.tensordot(t, ST.astype(np.float64), axes=(a, b)))  # |t| < 2^20, entries of ST sum to at most 15 * 256
+        legs = [l for i, l in enumerate(legs) if i not in a] + [(new, q) for i, q in enumerate(nb) if i not in b]
+        key = frozenset(sites) | {new}
+        if key in s.acc:
+            t0, l0 = s.acc.pop(key)
+            t0 += t.transpose([legs.index(l) for l in l0])
+            s.acc[key] = (s.K.red(t0), l0)
+        else:
+            s.acc[key] = (t, legs)
+
+    def vector(s):
+        ucheck(set(s.acc) == {frozenset(s.reg.sites)}, "one tensor left")
+        t, legs = s.acc.pop(frozenset(s.reg.sites))
+        return region_vector(s.reg, t, legs, s.K)
+
+
+def region_vector(reg, t, legs, K):
+    """like Region.vector for float64 arrays (exact integers if K.p is set)"""
+    f = np.ascontiguousarray(t.transpose([legs.index(l) for l in reg.legs])).reshape(-1)
+    v = np.concatenate([np.concatenate([f[reg.off[k][a : a + 2000]].sum(axis=1) for a in range(0, len(L), 2000)]) if k else f[:1] for k, L in reg.bylen.items()])
+    return K.red(np.bincount(reg.orb, weights=v, minlength=len(reg.reps)))
+
+
+def bond_join(K, L, R, bL, bR, oL=0, oR=0):
+    """sum over the opened axis pair (first oL = oR axes) and over the bonds (axes bL of L with bR of R, metric BM / 2)"""
+    for a in bR:
+        sh = [1] * R.ndim
+        sh[a] = 4
+        R = R * (np.abs(BM) if K.mag else BM).reshape(sh)
+    return K.mul(F(1, 2 ** len(bL)), K.tdot(L, R, list(range(oL)) + list(bL), list(range(oR)) + list(bR)))
+
+
+def dress_terms(K, D, lam, t, A3, A24, unit, only=None):
+    """Adds to A3 (3 x 3 block) and A24 (2 x 4 block) the tensors of the part of <Psi, H Psi> - lam <Psi, Psi> per site that contains D
+    (README 2b, table). unit(k, b): scale of the quantum tensor of k sites with b inner bonds against the classical one."""
+    lam, t = F(lam), F(t)
+    sc = D.scale * F(3, 2)  # three components, half a plaquette per site
+    use = lambda name: only is None or name in only
+    ext = D.ext
+    psi, d = D.psi.reshape((5,) * 4 + (2,) * 8), D.d.reshape((5,) * 4 + (2,) * 8)
+    fpsi, fd = K.arr(psi), K.arr(d)
+    kp, kd = [K.arr(MET)] * 4, 4
+    a, s, b = 1, 2, 3  # (1, 0), (1, 1), (0, 1)
+    legax = lambda site, nb, o: o + ext.index((site, nb))
+
+    # --- 4 sites
+    cl = D.cl
+    flat = lambda v: v.reshape((5,) * 4 + (256,))
+    P = lambda i, j, v: ap2(P70, v, i, j)
+    chi = lambda i, j: P(i, j, parity(PLAQ[i]) * ap1(OPZ, psi, i) + parity(PLAQ[j]) * ap1(OPZ, psi, j))
+    Phi = sum(parity(PLAQ[i]) * ap1(OPZ, psi, i) for i in range(4))
+    Psb = P(s, b, d)
+    u4 = unit(4, 4)
+
+    def four(bra, ket, c):
+        g = D.double(K, K.arr(bra), K.arr(ket), kp, [])
+        A3.add(PLAQ, ext, close_legs(K, g, ext), c / u4)
+
+    if use("four"):
+        four(Phi, d, 2 * lam * sc)
+        four(chi(s, b), d, (4 * (-2 - 2 * t * lam) + 8 * t) * sc / 70)
+        four(chi(s, a), Psb, 16 * t * sc / 70**2)
+        four(d, d, -lam * sc * D.scale)
+        four(d, Psb, 4 * sc * D.scale / 70)
+
+    # --- 5 sites: p and s' = (2, 1)
+    s1 = (2, 1)
+    if use("five"):
+        C5 = Cluster(list(PLAQ) + [s1])
+        lsite = SITE.reshape(5, 2, 2, 2, 2)
+        ax = legax((1, 1), s1, 4)
+        glue = np.moveaxis(np.tensordot(d, EPS, axes=(ax, 0)), -1, ax)  # leg of s -> raw west leg of s1
+        d5 = np.tensordot(glue, lsite, axes=(ax, 3))  # (5)*4, 7 legs, 5, 3 legs (east, north, south) of s1
+        d5 = np.moveaxis(d5, 11, 4)
+        p5 = np.moveaxis(np.tensordot(np.moveaxis(np.tensordot(psi, EPS, axes=(ax, 0)), -1, ax), lsite, axes=(ax, 3)), 11, 4)
+        e5 = [l for l in ext if l != ((1, 1), s1)] + [(s1, (3, 1)), (s1, (2, 2)), (s1, (2, 0))]
+        ucheck(e5 == C5.ext and (p5.reshape(C5.psi.shape) == C5.psi).all(), "5-site cluster")
+        chi5 = lambda i, j: P(i, j, parity(C5.sites[i]) * ap1(OPZ, p5, i) + parity(C5.sites[j]) * ap1(OPZ, p5, j))
+        u5, m5 = unit(5, 5), kp + [K.arr(MET)]
+
+        def five(bra, ket, c):
+            g = D.double(K, K.arr(bra), K.arr(ket), m5, [])
+            A3.add(C5.sites, e5, close_legs(K, g, e5), c / u5)
+
+        Pg, x = P(s, 4, d5), chi5(s, 4)
+        five(x, d5, (8 * (-2 - 2 * t * lam) + 16 * t) * sc / 70)
+        ucheck(amax(d5) < 1 << 50, "range")
+        five(x, P(s, b, d5) + P(s, a, d5), 16 * t * sc / 70**2)
+        five(chi5(s, b) + chi5(s, a), Pg, 16 * t * sc / 70**2)
+        five(d5, Pg, 8 * sc * D.scale / 70)
+        del Pg, x
+        del d5, p5, glue
+
+    # --- <chi_e| P_g D_p>, g = (s, s'), e = (s', t) or (s, u)
+    G = K.arr((np.multiply.outer(MET, MET).reshape(-1, 1) * P70).reshape(5, 5, 5, 5).transpose(0, 2, 1, 3).reshape(25, 25))  # (bra k, ket k), (bra j, ket j)
+
+    def three(asm, sidx, site1, sitet, c, second=None):
+        L = D.double(K, fpsi, fd, [K.arr(MET)] * 4, [sidx])
+        c2 = Cluster([site1, sitet])
+        n = len(c2.ext)
+        x2 = ap2(P70, parity(site1) * ap1(OPZ, c2.psi, 0) + parity(sitet) * ap1(OPZ, c2.psi, 1), 0, 1)
+        R = D.double(K, K.arr(x2.reshape((5, 5) + (2,) * n)), K.arr(c2.psi.reshape((5, 5) + (2,) * n)), [K.arr(MET)] * 2, [0])
+        R = K.dot(G, R.reshape(25, -1)).reshape(R.shape)
+        bonds = [((PLAQ[sidx], site1), (site1, PLAQ[sidx]))] + ([second] if second else [])
+        T = bond_join(K, L, R, [1 + ext.index(x) for x, _ in bonds], [1 + c2.ext.index(y) for _, y in bonds], 1, 1)
+        legs = [l for l in ext if l not in [x for x, _ in bonds]] + [l for l in c2.ext if l not in [y for _, y in bonds]]
+        asm.add(list(PLAQ) + [site1, sitet], legs, close_legs(K, T, legs), c / unit(6, 5 + len(bonds)))
+
+    c6 = 16 * t * sc / 70**2
+    if use("e22"):
+        three(A3, s, s1, (2, 2), c6)
+    if use("e20"):
+        three(A3, s, s1, (2, 0), c6, (((1, 0), (2, 0)), ((2, 0), (1, 0))))
+    if use("e24"):
+        three(A24, b, (0, 2), (0, 3), c6)
+    if use("e12"):
+        L = D.double(K, fpsi, fd, [K.arr(MET)] * 4, [s])  # (k0 raw bra, k ket)
+        site = SITE.reshape((5,) + (2,) * 4)
+        rs = D.double(K, K.arr(site), K.arr(site), [K.arr(MET)], [0]).reshape(25, -1)  # (bra, ket) x 4 legs E, N, W, S
+        R1 = K.dot(G, rs).reshape(5, 5, 4**4)  # (kbar, k; legs of s')
+        Ae = np.kron(OPZ, np.eye(5, dtype=np.int64)) * parity((1, 1)) + np.kron(np.eye(5, dtype=np.int64), OPZ) * parity((1, 2))
+        E2 = (P70 @ Ae).reshape(5, 5, 5, 5) * MET.reshape(1, 5, 1, 1)  # (kbar ibar; k0 i0)
+        R2 = K.dot(K.arr(E2.transpose(2, 0, 3, 1).reshape(25, 25)), rs).reshape(5, 5, 4**4)  # (k0, kbar; legs of u)
+        R = K.dot(R2.transpose(0, 2, 1).reshape(-1, 5), R1.reshape(5, -1)).reshape((5, 4**4, 5, 4**4)).transpose(0, 2, 1, 3).reshape((25,) + (4,) * 8)
+        u = (1, 2)
+        lu, l1 = [(u, (u[0] + x, u[1] + y)) for x, y in UD], [(s1, (s1[0] + x, s1[1] + y)) for x, y in UD]
+        bl = [1 + ext.index(((1, 1), u)), 1 + ext.index(((1, 1), s1))]
+        br = [1 + 3, 1 + 4 + 2]
+        T = bond_join(K, L, R, bl, br, 1, 1)
+        legs = [l for i, l in enumerate(ext) if i + 1 not in bl] + [l for i, l in enumerate(lu + l1) if i + 1 not in br]
+        A3.add(list(PLAQ) + [u, s1], legs, close_legs(K, T, legs), c6 / unit(6, 6))
+        del L, R, T
+
+    # --- <D_p| (4 P_(s b) - lam) |D_p'>, p' = p + (1, 1), common site c = s
+    if use("corner"):
+        rest = [(0, 0), (1, 0), (0, 1)]
+        cu = Cluster(rest)
+        U = cu.psi.reshape((5,) * 3 + (2,) * 8)
+        w = np.abs(WP).astype(np.float64) if K.mag else WP.astype(np.float64)
+        m3 = np.multiply.outer(np.multiply.outer(MET, MET), MET).reshape(-1, 1)
+
+        def side(v, vleg_open, U, uleg_open, dress_is_bra):
+            """v: (rest, c; legs), U: (rest; legs); returns (kc, bra-open 4, ket-open 4) x 6 double legs"""
+            vl = [i for i in range(8) if i not in vleg_open]
+            ul = [i for i in range(8) if i not in uleg_open]
+            v = K.arr((v.transpose([0, 1, 2, 3] + [4 + i for i in vleg_open] + [4 + i for i in vl]).reshape(125, -1) * m3))
+            U = K.arr(U.transpose([0, 1, 2] + [3 + i for i in uleg_open] + [3 + i for i in ul]).reshape(125, -1))
+            g = K.dot(v.T, U).reshape((5, 4) + (2,) * 6 + (4,) + (2,) * 6)  # kc, v-open, v legs, u-open, u legs
+            if dress_is_bra:
+                g = g.transpose([0, 1, 8] + [x for l in range(6) for x in (2 + l, 9 + l)])
+            else:
+                g = g.transpose([0, 8, 1] + [x for l in range(6) for x in (9 + l, 2 + l)])
+            g = g.reshape((80,) + (4,) * 6)
+            for l in range(6):
+                g = np.moveaxis(K.red(np.tensordot(w, g, axes=(1, 1 + l))), 0, 1 + l)
+            return g.reshape(80, -1)
+
+        order = [0, 1, 3, 2]  # positions of rest, then c, for p
+        dv = lambda v: v.transpose(order + list(range(4, 12)))
+        E, N, W, S_ = [((1, 1), (1 + x, 1 + y)) for x, y in UD]
+        uw, us = cu.ext.index(((0, 1), (1, 1))), cu.ext.index(((1, 0), (1, 1)))
+        Ut = np.moveaxis(np.tensordot(U, EPS, axes=(3 + uw, 0)), -1, 3 + uw)
+        Ut = np.moveaxis(np.tensordot(Ut, EPS, axes=(3 + us, 0)), -1, 3 + us)
+        legsL = [l for l in ext if l not in (E, N)]
+        ucheck([l for l in cu.ext if l not in (((0, 1), (1, 1)), ((1, 0), (1, 1)))] == [l for l in ext if l[0] in ((0, 0), (1, 0))] + [l for l in ext if l[0] == (0, 1)] and legsL == [l for l in ext if l[0] != (1, 1)], "corner legs")
+        # p' = p + (1, 1): its corner c is position 0; rest' = (2, 1), (2, 2), (1, 2)
+        sh = lambda q: (q[0] + 1, q[1] + 1)
+        ext2 = [(sh(x), sh(y)) for x, y in ext]
+        rest2 = [(2, 1), (2, 2), (1, 2)]
+        cu2 = Cluster(rest2)
+        ue, un = cu2.ext.index(((2, 1), (1, 1))), cu2.ext.index(((1, 2), (1, 1)))
+        U2 = cu2.psi.reshape((5,) * 3 + (2,) * 8)
+        U2 = np.moveaxis(np.tensordot(U2, EPS, axes=(3 + ue, 1)), -1, 3 + ue)
+        U2 = np.moveaxis(np.tensordot(U2, EPS, axes=(3 + un, 1)), -1, 3 + un)
+        legsR = [l for l in ext2 if l[0] != (1, 1)]
+        ucheck([l for l in cu2.ext if l[1] != (1, 1)] == legsR, "corner legs 2")
+        d2 = d.transpose([1, 2, 3, 0] + list(range(4, 12)))
+        R = side(d2, [ext2.index(W), ext2.index(S_)], U2, [ue, un], False)
+        mc = np.kron(MET, np.ones(16, dtype=np.int64)).reshape(-1, 1)
+        R = K.red(R * mc)
+        legs = [l for l in legsL] + legsR
+        # bra legs of c in p: E, N in the order (E, N) as U2 open (ue, un); ket legs of c in p': W, S as Ut open (uw, us)
+        for v, c in ((d, -4 * lam * sc * D.scale), (Psb, 16 * sc * D.scale / 70)):
+            Lm = side(dv(v), [ext.index(E), ext.index(N)], Ut, [uw, us], True)
+            T = K.dot(Lm.T, R).reshape((4,) * 12)
+            A3.add(rest + [(1, 1)] + rest2, legs, close_legs(K, T, legs), c / unit(7, 8))
+        del T, Lm, R
+
+    # --- <D_p| P_g |D_p'>, p' = p + (0, 2), g = (0, 1) - (0, 2); 2 x 4 block
+    if use("inline"):
+        L = D.double(K, fd, fpsi, [K.arr(MET)] * 4, [b])
+        R = D.double(K, fpsi, fd, [K.arr(MET)] * 4, [0])
+        R = K.dot(G, R.reshape(25, -1)).reshape(R.shape)
+        up = lambda q: (q[0], q[1] + 2)
+        ext2 = [(up(x), up(y)) for x, y in ext]
+        bl = [((0, 1), (0, 2)), ((1, 1), (1, 2))]
+        T = bond_join(K, L, R, [1 + ext.index(x) for x in bl], [1 + ext2.index((y, x)) for x, y in bl], 1, 1)
+        legs = [l for l in ext if l not in bl] + [l for l in ext2 if (l[1], l[0]) not in bl]
+        A24.add(list(PLAQ) + [up(q) for q in PLAQ], legs, close_legs(K, T, legs), 8 * sc * D.scale / 70 / unit(8, 10))
+
+
+def dress_vectors(K, D, lam, t, A, B, unit):
+    """the two coefficient vectors (orbit sums over matchings) of the part with D, 3 x 3 block A and 2 x 4 block B"""
+    A3, A24, p = Assembler(K, A), Assembler(K, B), list(PLAQ)
+    part = lambda *names: dress_terms(K, D, lam, t, A3, A24, unit, names)  # few large tensors are alive at any time
+    part("e24")
+    A24.grow(p + [(0, 2), (0, 3)], (1, 2))
+    A24.grow(p + [(0, 2), (0, 3), (1, 2)], (1, 3))
+    part("inline")
+    v24 = A24.vector()
+    part("four", "five", "e22")
+    A3.grow(p, (2, 1))
+    A3.grow(p + [(2, 1)], (2, 2))
+    A3.grow(p + [(2, 1), (2, 2)], (1, 2))
+    part("e12")
+    A3.grow(p + [(2, 1), (1, 2)], (2, 2))
+    part("corner")
+    A3.grow(p + [(2, 1), (2, 2), (1, 2)], (2, 0))
+    part("e20")
+    A3.grow(p + [(2, 1), (2, 0)], (2, 2))
+    A3.grow(p + [(2, 1), (2, 0), (2, 2)], (1, 2))
+    A3.grow([q for q in A.sites if q != (0, 2)], (0, 2))
+    return A3.vector(), v24
+
+
+def scale_units():
+    """scale(k sites, b inner bonds) = x^k y^b, from one and two sites; verified on the plaquette"""
+    x = cluster_scale(Cluster([(0, 0)]))
+    y = cluster_scale(Cluster([(0, 0), (1, 0)])) / x**2
+    ucheck(cluster_scale(Cluster(PLAQ)) == x**4 * y**4, "scale of the plaquette")
+    return lambda k, b: x**k * y**b
+
+
+ROUNDS = []
+
+
+def dress_exact(D, lam, t, A, B):
+    """dress_vectors as exact rational vectors: computed modulo primes, reconstructed with a proved size bound"""
+    unit = scale_units()
+    K = Field(None, True)  # nonnegative floats: every sum of products has relative error far below 1e-6
+    K.den = 1
+    bound = [float(v.max()) for v in dress_vectors(K, D, lam, t, A, B, unit)]
+    den = K.den * 4  # coefficients given to Assembler.add, times at most two bond factors 1/2
+    need = 2 * den * math.ceil(max(bound) * 1.001 + 1)
+    p, M, acc = 1 << 21, 1, None
+    while M <= need:
+        p -= 1
+        while any(p % q == 0 for q in range(2, 1500) if q < p):
+            p -= 1
+        if den % p == 0:
+            continue
+        res = np.concatenate(dress_vectors(Field(p), D, lam, t, A, B, unit))
+        ucheck((res == np.rint(res)).all() and np.abs(res).max() < p, "residues")
+        res = [int(x) * den % p for x in res.astype(np.int64)]
+        if acc is None:
+            acc, M = res, p
+        else:
+            inv = pow(M, -1, p)
+            acc = [a + M * ((r - a) * inv % p) for a, r in zip(acc, res)]
+            M *= p
+        ROUNDS.append(p)
+    out = [F(a - M if a > M // 2 else a, den) for a in acc]
+    ucheck(max(abs(x) for x in out) <= F(max(bound) * 1.001 + 1), "size bound")
+    n = len(A.reps)
+    return out[:n], out[n:]
+
+
+def observable(reg, M, S):
+    """integer tensor on the legs of reg.sites: classical weight times prod_{i in M} n_i^x prod_{e in S} 1 / (1 + n.n') (e inside)"""
+    t, legs = np.array(1, dtype=np.int64), []
+    for v in [reg.sites[0]] + grow_order([reg.sites[0]], reg.sites[1:]):
+        nb = [(v[0] + d[0], v[1] + d[1]) for d in UD]
+        ten = (SX if v in M else ST).copy()
+        for k in range(4):
+            if frozenset((v, nb[k])) in S:  # without the factor of the edge only the constant term remains
+                np.moveaxis(ten, k, 0)[1:] = 0
+        a = [i for i, l in enumerate(legs) if l[1] == v]
+        b = [nb.index(legs[i][0]) for i in a]
+        t = exact_contract(t, ten, a, b)
+        legs = [l for i, l in enumerate(legs) if i not in a] + [(v, q) for i, q in enumerate(nb) if i not in b]
+    return t.transpose([legs.index(l) for l in reg.legs]).astype(np.int64)
+
+
+def congruent(o1, o2):
+    """is there a lattice symmetry (translation times point symmetry) mapping observable o1 = (M, S) to o2?"""
+    n1 = (frozenset(o1[0]), frozenset(frozenset(e) for e in o1[1]))
+    n2 = (frozenset(o2[0]), frozenset(frozenset(e) for e in o2[1]))
+    pts = lambda n: sorted(n[0] | {p for e in n[1] for p in e})
+    for m in LATTICE:
+        g = lambda p: (m[0] * p[0] + m[1] * p[1], m[2] * p[0] + m[3] * p[1])
+        a, b = min(g(p) for p in pts(n1)), min(pts(n2))
+        h = lambda p: (g(p)[0] - a[0] + b[0], g(p)[1] - a[1] + b[1])
+        if (frozenset(map(h, n1[0])), frozenset(frozenset(map(h, e)) for e in n1[1])) == n2:
+            return True
+    return False
+
+
+def equality_vectors(A, B, eqs, den):
+    """eqs: list of (m, kind, o1, o2), m an integer: the numerators of sum (m / den) (E[o1] - E[o2]) = 0 (README 2c). o1 lives in the 3 x 3 block,
+    o2 in the 3 x 3 block (kind 'A') or in the 2 x 4 block (kind 'B')."""""
+    use = {"A": {}, "B": {}}
+    for m, kind, o1, o2 in eqs:
+        ucheck(kind in "AB" and congruent(o1, o2) and len(o1[0]) % 2 == 0, "equality")
+        use["A"][o1] = use["A"].get(o1, 0) + m
+        use[kind][o2] = use[kind].get(o2, 0) - m
+    out = []
+    for reg, u in ((A, use["A"]), (B, use["B"])):
+        tot, size = np.zeros((4,) * reg.n, dtype=np.int64), 0
+        for (M, S), m in u.items():
+            if m:
+                ucheck(set(M) <= set(reg.sites) and all(set(e) <= set(reg.sites) for e in S), "inside the block")
+                x = observable(reg, set(M), {frozenset(e) for e in S})
+                size += abs(m) * amax(x)
+                ucheck(size < I63, "equality range")
+                x *= m
+                tot += x
+                del x
+        g = max(int(np.gcd.reduce(tot.reshape(-1))), 1)
+        tot //= g
+        lo = ((tot + (1 << 23)) % (1 << 24)) - (1 << 23)
+        tot -= lo
+        tot >>= 24
+        hi = tot
+        ucheck(amax(hi) < 1 << 45, "limb")
+        v = [a + (b << 24) for a, b in zip(reg.vector(lo, reg.legs), reg.vector(hi, reg.legs))]
+        out.append([F(g * a, den) for a in v])
+    return out
+
+
+def phi_dress(D, A):
+    """numerator vector of <Phi, D> / N (sum of the three components)"""
+    psi = D.psi.reshape((5,) * 4 + (256,))
+    Phi = sum(parity(PLAQ[i]) * ap1(OPZ, psi, i) for i in range(4))
+    g = D.cl.gram(Phi, D.d)
+    ucheck(amax(g) < I63 // (1 << 10), "range")
+    t = D.cl.classical(g + g.T)
+    gc = max(int(np.gcd.reduce(t.reshape(-1))), 1)
+    t = t // gc
+    v, scale, base = [0] * len(A.reps), 1, 1 << 20
+    while t.any():  # signed limbs keep every contraction inside int64
+        lo = ((t + base // 2) % base) - base // 2
+        w = A.vector(*grow(lo, list(D.cl.ext), grow_order(D.cl.sites, [r for r in A.sites if r not in D.cl.ix])))
+        v = [a + scale * b for a, b in zip(v, w)]
+        t, scale = (t - lo) // base, scale * base
+    c = D.scale * F(3, 2) * gc / 2 / cluster_scale(D.cl)
+    return [c * x for x in v]
+
+
+# Trial vector, multipliers and coefficients: any rational values give a valid bound (README 2b, 2c, 2d); found by a floating-point search.
+LAM, T_DRESS = F(1593, 100000), F(33, 40)
+# (coefficient, operators applied right to left): P = P^(4) of two sites, H = 2 S.S of two sites, S = spin operator, on the sites 0..3 of PLAQ
+WORDS = [
+    (F(51, 1000), [('P', 0, 1), ('P', 0, 3), ('H', 0, 1), ('S', 0)]),
+    (F(-61, 500), [('P', 0, 1), ('P', 0, 3), ('S', 0)]),
+    (F(9, 1000), [('P', 0, 1), ('P', 0, 3), ('H', 1, 3), ('S', 0)]),
+    (F(-749, 1000), [('P', 0, 1), ('P', 1, 2), ('P', 2, 3), ('S', 2)]),
+    (F(-19, 500), [('P', 0, 1), ('P', 1, 2), ('H', 0, 2), ('S', 2)]),
+]
+# (multiplier * EQ_DEN, block of the second place, observable at the first place, the same observable at the second place); observable = (M, S), see `observable`
+EQ_DEN = 1000
+EQS = [
+    (-96189, 'A', (((0, 1), (2, 1)), (((1, 0), (1, 1)), ((1, 1), (2, 1)))), (((0, 2), (2, 2)), (((1, 1), (1, 2)), ((1, 2), (2, 2))))),
+    (4576, 'B', (((1, 2), (2, 2)), (((0, 2), (1, 2)), ((1, 1), (1, 2)))), (((1, 1), (1, 2)), (((0, 2), (1, 2)), ((1, 2), (1, 3))))),
+    (-32930, 'A', (((0, 1), (1, 0), (1, 1), (2, 1)), (((1, 0), (1, 1)), ((1, 1), (2, 1)))), (((0, 2), (1, 1), (1, 2), (2, 2)), (((1, 1), (1, 2)), ((1, 2), (2, 2))))),
+    (168221, 'A', (((0, 0), (2, 1)), (((0, 1), (1, 1)),)), (((0, 1), (2, 2)), (((0, 2), (1, 2)),))),
+    (-224620, 'A', (((0, 0), (2, 1)), (((0, 0), (0, 1)), ((1, 1), (2, 1)))), (((0, 1), (2, 2)), (((0, 1), (0, 2)), ((1, 2), (2, 2))))),
+    (127327, 'A', (((0, 0), (2, 1)), (((0, 1), (1, 1)), ((1, 1), (2, 1)))), (((0, 1), (2, 2)), (((0, 2), (1, 2)), ((1, 2), (2, 2))))),
+    (-1152796, 'A', (((0, 1), (1, 1), (2, 0), (2, 1)), (((1, 0), (1, 1)),)), (((0, 2), (1, 2), (2, 1), (2, 2)), (((1, 1), (1, 2)),))),
+    (-203267, 'A', (((0, 0), (2, 1)), (((0, 1), (1, 1)), ((1, 0), (1, 1)))), (((0, 1), (2, 2)), (((0, 2), (1, 2)), ((1, 1), (1, 2))))),
+    (108650, 'A', (((0, 1), (1, 1), (2, 0), (2, 1)), (((1, 0), (2, 0)),)), (((0, 2), (1, 2), (2, 1), (2, 2)), (((1, 1), (2, 1)),))),
+    (570827, 'A', (((0, 1), (1, 1), (2, 0), (2, 1)), (((0, 0), (1, 0)), ((1, 0), (1, 1)))), (((0, 2), (1, 2), (2, 1), (2, 2)), (((0, 1), (1, 1)), ((1, 1), (1, 2))))),
+    (61988, 'B', (((0, 2), (1, 2), (2, 1), (2, 2)), (((0, 2), (1, 2)), ((2, 1), (2, 2)))), (((0, 1), (1, 1), (1, 2), (1, 3)), (((0, 1), (1, 1)), ((1, 2), (1, 3))))),
+    (2809, 'B', (((1, 2), (2, 2)), (((1, 0), (2, 0)), ((1, 2), (2, 2)))), (((0, 2), (1, 2)), (((0, 0), (1, 0)), ((0, 2), (1, 2))))),
+    (190199, 'A', (((0, 0), (1, 1), (2, 0), (2, 1)), (((0, 0), (1, 0)), ((1, 1), (2, 1)))), (((0, 1), (1, 2), (2, 1), (2, 2)), (((0, 1), (1, 1)), ((1, 2), (2, 2))))),
+    (-369378, 'A', (((0, 0), (1, 1), (2, 0), (2, 1)), (((1, 0), (2, 0)), ((1, 1), (2, 1)))), (((0, 1), (1, 2), (2, 1), (2, 2)), (((1, 1), (2, 1)), ((1, 2), (2, 2))))),
+    (129697, 'A', (((0, 1), (1, 1), (2, 0), (2, 1)), (((1, 0), (2, 0)), ((2, 0), (2, 1)))), (((0, 2), (1, 2), (2, 1), (2, 2)), (((1, 1), (2, 1)), ((2, 1), (2, 2))))),
+    (17618, 'B', (((0, 1), (1, 1), (1, 2), (2, 2)), (((1, 2), (2, 2)), ((2, 1), (2, 2)))), (((0, 1), (0, 2), (1, 0), (1, 1)), (((0, 0), (1, 0)), ((1, 0), (1, 1))))),
+    (83950, 'A', (((0, 2), (1, 2)), (((0, 2), (1, 2)), ((1, 1), (1, 2)))), (((1, 2), (2, 2)), (((1, 2), (2, 2)), ((2, 1), (2, 2))))),
+    (-69032, 'A', (((0, 2), (1, 2)), (((0, 0), (0, 1)), ((1, 1), (1, 2)))), (((1, 2), (2, 2)), (((1, 0), (1, 1)), ((2, 1), (2, 2))))),
+    (-7915, 'B', (((0, 1), (2, 2)), (((0, 1), (1, 1)), ((1, 2), (2, 2)))), (((0, 3), (1, 1)), (((0, 2), (0, 3)), ((1, 1), (1, 2))))),
+    (-17777, 'B', (((0, 1), (1, 2), (2, 1), (2, 2)), (((1, 2), (2, 2)), ((2, 1), (2, 2)))), (((0, 0), (0, 2), (1, 0), (1, 1)), (((0, 0), (1, 0)), ((1, 0), (1, 1))))),
+    (7017, 'B', (((0, 1), (2, 2)), (((1, 1), (2, 1)), ((1, 2), (2, 2)))), (((0, 3), (1, 1)), (((0, 1), (0, 2)), ((1, 1), (1, 2))))),
+    (-6774, 'B', (((1, 2), (2, 2)), (((1, 2), (2, 2)), ((2, 1), (2, 2)))), (((1, 0), (1, 1)), (((0, 0), (1, 0)), ((1, 0), (1, 1))))),
+    (3088, 'B', (((1, 2), (2, 2)), (((1, 2), (2, 2)), ((2, 1), (2, 2)))), (((0, 3), (1, 3)), (((0, 3), (1, 3)), ((1, 2), (1, 3))))),
+    (-3054, 'B', (((1, 2), (2, 2)), (((1, 1), (2, 1)), ((1, 2), (2, 2)))), (((0, 3), (1, 3)), (((0, 2), (1, 2)), ((0, 3), (1, 3))))),
+    (-304087, 'A', (((0, 0), (0, 2), (1, 0), (1, 2)), (((1, 0), (1, 1)), ((1, 1), (1, 2)))), (((1, 0), (1, 2), (2, 0), (2, 2)), (((2, 0), (2, 1)), ((2, 1), (2, 2))))),
+    (14338, 'B', (((0, 2), (2, 2)), (((0, 1), (0, 2)), ((1, 2), (2, 2)))), (((1, 0), (1, 2)), (((0, 2), (1, 2)), ((1, 0), (1, 1))))),
+    (219846, 'A', (((0, 1), (1, 1), (2, 0), (2, 1)), (((0, 0), (0, 1)), ((2, 0), (2, 1)))), (((0, 2), (1, 2), (2, 1), (2, 2)), (((0, 1), (0, 2)), ((2, 1), (2, 2))))),
+    (-44555, 'B', (((0, 1), (1, 2), (2, 1), (2, 2)), (((0, 1), (1, 1)), ((2, 1), (2, 2)))), (((0, 1), (0, 3), (1, 1), (1, 2)), (((0, 1), (1, 1)), ((0, 2), (0, 3))))),
+    (16202, 'B', (((0, 1), (1, 2), (2, 1), (2, 2)), (((1, 1), (2, 1)), ((2, 1), (2, 2)))), (((0, 1), (0, 3), (1, 1), (1, 2)), (((0, 1), (0, 2)), ((0, 1), (1, 1))))),
+    (-6422, 'B', (((1, 2), (2, 2)), (((1, 2), (2, 2)), ((2, 1), (2, 2)))), (((1, 1), (1, 2)), (((0, 1), (1, 1)), ((1, 1), (1, 2))))),
+    (-7303, 'B', (((0, 2), (2, 2)), (((0, 2), (1, 2)), ((1, 2), (2, 2)))), (((1, 1), (1, 3)), (((1, 1), (1, 2)), ((1, 2), (1, 3))))),
+    (79306, 'A', (((1, 0), (2, 1)), (((0, 0), (0, 1)), ((1, 0), (1, 1)))), (((1, 1), (2, 2)), (((0, 1), (0, 2)), ((1, 1), (1, 2))))),
+    (-2618, 'B', (((1, 1), (2, 2)), (((1, 1), (2, 1)), ((1, 2), (2, 2)))), (((0, 1), (1, 2)), (((0, 1), (1, 1)), ((0, 2), (1, 2))))),
+    (5027, 'B', (((0, 1), (1, 1), (1, 2), (2, 2)), (((1, 1), (2, 1)), ((1, 2), (2, 2)))), (((0, 1), (0, 2), (1, 0), (1, 1)), (((0, 0), (0, 1)), ((1, 0), (1, 1))))),
+    (-2873, 'B', (((0, 2), (1, 1), (1, 2), (2, 2)), (((1, 1), (2, 1)), ((1, 2), (2, 2)))), (((0, 1), (1, 0), (1, 1), (1, 2)), (((0, 0), (0, 1)), ((1, 0), (1, 1))))),
+    (1688, 'B', (((1, 2), (2, 2)), (((0, 1), (1, 1)), ((1, 2), (2, 2)))), (((1, 0), (1, 1)), (((0, 1), (0, 2)), ((1, 0), (1, 1))))),
+    (-2595, 'B', (((0, 2), (2, 2)), (((1, 2), (2, 2)), ((2, 1), (2, 2)))), (((1, 0), (1, 2)), (((0, 0), (1, 0)), ((1, 0), (1, 1))))),
+    (14732, 'B', (((0, 1), (1, 2), (2, 1), (2, 2)), (((0, 1), (1, 1)), ((2, 1), (2, 2)))), (((0, 0), (0, 2), (1, 0), (1, 1)), (((0, 0), (1, 0)), ((0, 1), (0, 2))))),
+    (4730, 'B', (((1, 0), (1, 2), (2, 0), (2, 2)), (((1, 2), (2, 2)), ((2, 1), (2, 2)))), (((0, 1), (0, 3), (1, 1), (1, 3)), (((0, 3), (1, 3)), ((1, 2), (1, 3))))),
+    (17809, 'B', (((0, 2), (1, 2), (2, 1), (2, 2)), (((1, 2), (2, 2)), ((2, 1), (2, 2)))), (((0, 0), (1, 0), (1, 1), (1, 2)), (((0, 0), (1, 0)), ((1, 0), (1, 1))))),
+    (-19993, 'B', (((0, 2), (1, 2), (2, 1), (2, 2)), (((0, 2), (1, 2)), ((2, 1), (2, 2)))), (((0, 0), (1, 0), (1, 1), (1, 2)), (((0, 0), (1, 0)), ((1, 1), (1, 2))))),
+    (-1916, 'B', (((1, 2), (2, 2)), (((1, 2), (2, 2)), ((2, 0), (2, 1)))), (((0, 3), (1, 3)), (((0, 3), (1, 3)), ((1, 1), (1, 2))))),
+    (13486, 'A', (((0, 2), (1, 2)), (((0, 2), (1, 2)), ((1, 0), (1, 1)))), (((1, 2), (2, 2)), (((1, 2), (2, 2)), ((2, 0), (2, 1))))),
+    (-6397, 'B', (((0, 1), (1, 1), (1, 2), (2, 2)), (((1, 1), (1, 2)), ((1, 2), (2, 2)))), (((0, 1), (0, 2), (1, 0), (1, 1)), (((0, 1), (1, 1)), ((1, 0), (1, 1))))),
+    (1515, 'B', (((1, 2), (2, 2)), (((0, 2), (1, 2)), ((1, 2), (2, 2)))), (((1, 0), (1, 1)), (((1, 0), (1, 1)), ((1, 1), (1, 2))))),
+    (-66946, 'A', (((0, 0), (1, 0), (1, 1), (2, 1)), (((0, 1), (1, 1)), ((2, 0), (2, 1)))), (((0, 1), (1, 1), (1, 2), (2, 2)), (((0, 2), (1, 2)), ((2, 1), (2, 2))))),
+    (402, 'B', (((1, 1), (2, 2)), (((1, 2), (2, 2)), ((2, 1), (2, 2)))), (((0, 2), (1, 3)), (((0, 3), (1, 3)), ((1, 2), (1, 3))))),
+    (-764, 'B', (((1, 1), (2, 2)), (((1, 1), (2, 1)), ((1, 2), (2, 2)))), (((0, 2), (1, 3)), (((0, 2), (1, 2)), ((0, 3), (1, 3))))),
+    (-1083, 'B', (((1, 1), (2, 2)), (((1, 1), (2, 1)), ((1, 2), (2, 2)))), (((0, 3), (1, 2)), (((0, 2), (0, 3)), ((1, 2), (1, 3))))),
+    (1333, 'B', (((1, 2), (2, 2)), (((1, 2), (2, 2)), ((2, 1), (2, 2)))), (((0, 1), (1, 1)), (((0, 1), (1, 1)), ((1, 0), (1, 1))))),
+]
+# structure factor: alpha_x and a(x, y) of README 2d in units of 10^-6; decay rate of the walks, cut of the spectrum, contraction margin
+ALPHA = [F(q, 10**6) for q in (-6383176, 9913467, -910764, -2070182, 85305, 48994, 18199, 4832, 631,)]
+COEF = {k: F(q, 10**6) for k, q in {(0, 0): -10451229, (0, 1): 12814341, (0, 2): -63651472, (0, 3): 1413780, (1, 0): 11935861, (1, 1): -6104121, (1, 2): 60699170, (1, 3): 3256190, (2, 0): -859670, (2, 1): -569998, (2, 2): -9131843, (3, 0): -1953706, (3, 1): -3257061}.items()}
+WALK = (F(733, 1000), F(37, 50), F(1, 1000))
+
+
+def main():
+    data = upper_data()
+    check(certify5(data, LAM, T_DRESS, WORDS, EQS, EQ_DEN, ALPHA, COEF, WALK), "upper end")
+    del data
+    matchings.cache_clear()
+    automaton.cache_clear()
+    leg_signs.cache_clear()
+    gc.collect()
+    print(f"UPPER END CERTIFIED: gamma_L <= {LAM} = {float(LAM)} for all even L >= 10^5", flush=True)
+    star()
+    ring_check()
+    lo, lo_str = certify_lower_bound()
+    check(0 < lo <= LAM and F(lo_str) == lo, "interval")
+    print(json.dumps({"interval": [lo_str, str(LAM)]}))
+
+
+if __name__ == "__main__":
+    main()
