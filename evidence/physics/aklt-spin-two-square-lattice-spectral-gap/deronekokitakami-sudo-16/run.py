@@ -2177,7 +2177,7 @@ class DepthTables:
    self.boxes[ex]=q
   return self.boxes[ex]
  def cell(self,a,a1,b,b1,s,T,warm,lat):
-  """Bounds for all centres with least depths in a .. a1 (vertical), b .. b1 (horizontal) in the family with depth sums >= s (README TB3). [README TB5]"""
+  """Bounds (per kind and end) for all centres with least depths in a .. a1 (vertical), b .. b1 (horizontal) in the family with depth sums >= s (README TB3, TB5)."""
   far=lambda d,d1,t:t-d1 if 2*d1<t else max(d,(t+1)//2)  # min of max(t - x, x) over x = d .. d1
   L=HALF[max(k for k in HALF if k<=min(a,b))]
   fa,fb=far(a,a1,s[0]),b if lat else far(b,b1,s[1])
@@ -2192,27 +2192,30 @@ class DepthTables:
   if warm and warm[0]!=q.ex:  # proposals of another box, cut or continued
    ix,iy=[np.clip(np.arange(q.ex[i],q.ex[i]+k),warm[0][i]+1,warm[0][i+1]-1)-warm[0][i]for i,k in((0,q.nx),(2,q.ny))]
    warm=q.ex,{k:v[:,ix][:,:,iy]for k,v in warm[1].items()}
+  check(not lat or q.ex[0]==-q.ex[1],"TB5: symmetric box")
   warm,new,out=warm[1]if warm else{},{},[]
   h,new[0]=self.solve(q,w,None,[],1,False,warm.get(0),1e-6)
   b0=self.br
   go={v:[self.comp[v][:,q.x+dx+b0,q.y+dy+b0][self.nx[:,e]]for e,(dx,dy)in enumerate(D)]for v in self.ends}
   for i,U in enumerate(T):
-   if lat:  # A(a') resp. B(a') QB^x
+   if lat:  # A(a'), B(a') QB^x (east face), B(a') of the mirror kind QB^-x (west face)
     G=np.stack([np.maximum(U[k,near[0]],np.where(flip[0],U[MIR_N[k],opp[0]],0))for k in range(6)])
     if i:
      g=10**9
-     p={x:ceil(QB**x*g)for x in range(q.ex[0],q.ex[1]+1)}
+     p={x:ceil(QB**(x if i==1 else-x)*g)for x in range(q.ex[0],q.ex[1]+1)}
      G=np.array(-(-G.astype(object)*np.array([p[int(x)]for x in q.x],dtype=object)//g),dtype=np.int64)
    else:
     G=np.stack([np.maximum.reduce([U[k,near[0],near[1]],np.where(flip[0],U[MIR_N[k],opp[0],near[1]],0),np.where(flip[1],U[MIR_E[k],near[0],opp[1]],0),np.where(flip[0]&flip[1],U[MIR_E[MIR_N[k]],opp[0],opp[1]],0)])for k in range(6)])
    sig=max(1e-8,min(1e-6,4e-4*float((U[:,a]if lat else U[:,a,b]).min())/UG))
    mark=[-(-(be[self.cl[:,e]]*(inn@G)+al[self.cl[:,e]]*(oth@G))//UG)for e,(inn,oth)in enumerate(self.pairs)]
-   X={}
+   X=X if i==2 else{}
    for v in self.ends:
+    if i==2 and v>1:
+     continue  # v = N, S: the west term from u is the east term from the mirror image of u (box and weights are symmetric)
     src=sum(m*g for m,g in zip(mark,go[v]))
-    X[v],new[i,v]=self.solve(q,w,src,[q.at(0,0),q.at(*D[v])],0,False,warm.get((i,v)),sig)
+    X[v],new[i,v]=self.solve(q,w,src,[q.at(0,0),q.at(*D[v])],0,False,warm.get((i,v),new.get((1,v))),sig)
    beta=lambda u,v:0 if i else F(9,25)*(q.val(h,u)*q.h4[v]+q.free[0][u]*q.free[1][v])
-   out.append([min(beta(u,v)+q.val(X[v],u)for v,u in o)for o in self.opts])
+   out.append([[beta(u,v)+q.val(X[v],u^1 if i==2 and u<2<=v else u)for v,u in o]for o in self.opts])  # per kind: one value for every end u
   return out,(q.ex,new)
  def expand(self,C):
   """The bounds used at the marks: T0, T1, T2 (6, DM+1, DM+1) and A, B (6, DM+1) from the values C of the cells; nonincreasing in the depths (raised if necessary)."""
@@ -2251,14 +2254,15 @@ class DepthTables:
    t,a,_,b,_=c
    if t<3 and bool((C[c]>=self.site[t][3][a,b]).all()):
     continue  # TB1 (d) is enough for all kinds
-   val,warm=self.cell(*c[1:],SUMS[min(t,2)],[A,B]if t==3 else[T[t]],warm,t==3)
-   for i,v in enumerate(val):
-    goal=C[(t+i,*c[1:])]
-    for k in range(6):
-     if t==3 or int(goal[k])<int(self.site[t][3][a,b]):  # else TB1 (d) is enough
-      ratio=v[k]*UG/int(goal[k])
-      worst=max(worst,ratio)
-      check(ratio<1,f"TB: cell {(t + i, *c[1:])}, kind {k}")
+   val,warm=self.cell(*c[1:],SUMS[min(t,2)],[A,B,B[MIR_E]]if t==3 else[T[t]],warm,t==3)
+   last=min(c[2],DM)  # A and B are nonincreasing: the last depth of the step has the least values
+   goal=[C[c]]if t<3 else[A[:,last],B[:,last],B[MIR_E,last]]
+   for k in range(6):
+    if t==3 or int(goal[0][k])<int(self.site[t][3][a,b]):  # else TB1 (d) is enough
+     # README TB5: one end u must satisfy all the inequalities (A, the east and the west term of B)
+     ratio=min(max(v[k][j]*UG/int(z[k])for v,z in zip(val,goal))for j in range(len(self.opts[k])))
+     worst=max(worst,ratio)
+     check(ratio<1,f"TB: cell {c}, kind {k}")
   print(f"depth tables: {len(CELLS)} cells, largest ratio {float(worst):.5f}",flush=True)
   return T[1],T[2],A,B
 def certify_lower_bound():
