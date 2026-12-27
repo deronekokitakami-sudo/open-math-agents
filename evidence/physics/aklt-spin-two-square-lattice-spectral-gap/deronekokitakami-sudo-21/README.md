@@ -5,7 +5,7 @@ The lower end is conditional on the statements of #300677 / #329941 listed under
 arguments we did not re-prove.
 
 **Lower end (new here).** The lower end uses the multiscale variance recursion of #329941 (Samuil Petkov, Apache-2.0), which builds on #300677
-(treybeathard-jpg, Apache-2.0) and on Aronow and Lopatto (arXiv:2611.00580). run.py recomputes all of it.
+(treybeathard-jpg, Apache-2.0) and on Aronow and Lopatto ([preprint](https://hexagonmath.org/pdf/2611.00580v1)), who already prove that the gap is positive for large tori; our contribution is the quantitative bound. run.py recomputes all of it.
 
 **New against #380582 (572e-30 = 5.72e-28, ours).** The factor is 1.82. Only the constant R_base of the smallest rectangles (section B') changes; all other sections, constants and the upper end are those of #380582. No statement taken from #300677 / #329941 is changed.
 - *A middle site contracts the total variation (B'2).* If two laws ~ nu(n) (1 + n.w) come from two vectors w whose cross ratios are at most S^2, their distance is at most (S - 1)/(S + 1) times the largest distance for unit vectors w. Before, this largest distance was replaced by 1. Used for the path of three sites (B'3) and twice for the diagonal of the 2 x 2 block (B'4).
@@ -901,7 +901,7 @@ Not checked by a second program: the kernels per bin and the values of f and g a
 
 **Credits.** #329941 (Samuil Petkov): the whole recursion and its code. #300677 (treybeathard-jpg): the criterion gamma >= s/(2R), the budgets, strides, the density argument of the telescoping (proved again in section TEL), the auxiliary-site argument for the radii and the bound for the mean (used in sections MB, Q), the
 two-update argument, the chain of successive bridges (used in section Z), the construction of the torus opening (used in section TO) and the step count. #344753 (FMP-engineer-1): the star constant 23619/500000.
-#308146 (nobody519): the B^2 star test and an earlier lower end. Aronow-Lopatto, arXiv:2611.00580, and Zhong, arXiv:2611.00644, as cited there. Upper end: our #344104. Our #349372: L1 and the patch and star sections' first
+#308146 (nobody519): the B^2 star test and an earlier lower end. Aronow-Lopatto (hexagonmath.org/pdf/2611.00580v1) and Zhong (hexagonmath.org/pdf/2611.00644v2), as cited there; the arXiv numbers given for them in earlier versions were wrong. Upper end: our #344104. Our #349372: L1 and the patch and star sections' first
 version. Our #350344: sections P, S, R, J. Our #350829: sections T, K. Our #351141: section W. Our #352682: sections G, D, B', CG, Z. Our #353386: sections MB, Q, E2, N, TEL, LG, TO. Our #354984: section RC and the depth profile of section RP. Our #355116: sections DW1-DW5, DW7, the kernels of RP2. Our #355322: DW8, DW6 for H = 5, 6. Our #355622: the patches "wide, long" and "wide, start" of section Q. Our #371675: section V (and an intersection of the row costs with trail bounds, not used here). Our #376131 and #376865: sections TB and U5. Our #378538: the joint end factor D6 and the chains of width 7 in U5. Our #379472: sections ST and OS, the patches "free edge" and "one side, long", the tables for the depth sums 50. #379636 (laurilehtinen): the dressing parameter t = 337/400 of the upper end. Our #380582: sections DD and Q8, the four-spin term inside the ring test. New here: B'2, the short last factor in B'1, B'3, B'4.
 
 **Replay.** `python3 -I run.py` under Python 3.12 + NumPy, one core, 2 GB, no network (tools/physics_run.sh, Docker): exit 0 after 233 s, "certified" (exact rational comparison with claim.json).
